@@ -6,6 +6,7 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -40,17 +41,48 @@ class SubscriptionJob : JobService() {
     }
 
     companion object {
-        private const val ID = 5173
+        private const val ID_PERIODIC = 5173
+        private const val ID_NOW = 5174
         private val generation = AtomicInteger()
+
+        /** Periodic safety net (15 min), kept alongside AlarmManager wake-ups. */
         fun schedule(context: Context) {
-            val scheduler = context.getSystemService(JobScheduler::class.java)
-            if (scheduler.getPendingJob(ID) != null) return
-            val job = JobInfo.Builder(ID, ComponentName(context, SubscriptionJob::class.java))
+            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
+            if (scheduler.getPendingJob(ID_PERIODIC) != null) return
+            val job = JobInfo.Builder(ID_PERIODIC, ComponentName(context, SubscriptionJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                 .setPeriodic(15 * 60_000L)
                 .setPersisted(true)
                 .build()
             scheduler.schedule(job)
+        }
+
+        /**
+         * Immediate expedited one-shot refresh triggered by AlarmManager (even out of Doze)
+         * with exponential backoff on failure.
+         */
+        fun enqueueNow(context: Context) {
+            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
+            val component = ComponentName(context, SubscriptionJob::class.java)
+            if (Build.VERSION.SDK_INT >= 31) {
+                val expedited = runCatching {
+                    JobInfo.Builder(ID_NOW, component)
+                        .setExpedited(true)
+                        .setBackoffCriteria(5 * 60_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
+                        .build()
+                }.getOrNull()
+                if (expedited != null && runCatching { scheduler.schedule(expedited) }.getOrDefault(JobScheduler.RESULT_FAILURE) == JobScheduler.RESULT_SUCCESS) {
+                    return
+                }
+            }
+            val fallback = JobInfo.Builder(ID_NOW, component)
+                .setBackoffCriteria(5 * 60_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
+                .build()
+            runCatching { scheduler.schedule(fallback) }
+        }
+
+        fun cancelNow(context: Context) {
+            context.getSystemService(JobScheduler::class.java)?.cancel(ID_NOW)
         }
     }
 }

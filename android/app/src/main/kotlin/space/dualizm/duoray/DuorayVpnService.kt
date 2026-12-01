@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -17,6 +18,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.File
+import java.net.InetAddress
 
 /**
  * Opens the TUN and hands it to Rust, which runs xray on it (xray-core's
@@ -33,6 +35,8 @@ class DuorayVpnService : VpnService() {
         super.onCreate()
         instance = this
         Native.boot(this)
+        SubscriptionJob.schedule(this)
+        SubscriptionAlarm.restore(this)
         NetworkWatcher.start(applicationContext)
         // With the screen off (Always On Display too) nobody sees the speeds:
         // Rust stops reading them and updating the notification.
@@ -63,6 +67,7 @@ class DuorayVpnService : VpnService() {
                 shutdown()
                 return START_NOT_STICKY
             }
+            markActive(true)
             return START_STICKY
         }
         val fd = tun ?: establish()
@@ -77,16 +82,39 @@ class DuorayVpnService : VpnService() {
             shutdown()
             return START_NOT_STICKY
         }
+        markActive(true)
         return START_STICKY
     }
 
+    private fun markActive(active: Boolean) {
+        val marker = File(filesDir, "run/vpn-active")
+        if (active) {
+            runCatching {
+                marker.parentFile?.mkdirs()
+                marker.writeText("1")
+            }
+        } else {
+            runCatching { marker.delete() }
+        }
+    }
+
     private fun establish(): ParcelFileDescriptor? = runCatching {
+        val exclude = excludeLan()
         val builder = Builder()
             .setSession(getString(R.string.app_name))
             .setMtu(MTU)
             .addAddress(ADDRESS, 30)
             .addDnsServer(DNS)
-        for ((address, prefix) in routes(excludeLan())) builder.addRoute(address, prefix)
+        for ((address, prefix) in routes(exclude)) builder.addRoute(address, prefix)
+        if (runCatching { Native.ipv6Enabled() }.getOrDefault(false)) {
+            builder.addAddress(ADDRESS_V6, 126)
+            builder.addDnsServer(DNS_V6)
+            builder.addRoute("::", 0)
+            if (exclude && Build.VERSION.SDK_INT >= 33) {
+                runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7)) }
+                runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10)) }
+            }
+        }
         applyAppRules(builder)
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
         builder.establish()
@@ -115,7 +143,9 @@ class DuorayVpnService : VpnService() {
      * stays outside, so xray reaches the servers directly.
      */
     private fun applyAppRules(builder: Builder) {
-        val apps = runCatching { JSONObject(File(filesDir, "mobile.json").readText()).optJSONObject("apps") }.getOrNull()
+        val mobile = runCatching { JSONObject(File(filesDir, "mobile.json").readText()) }.getOrNull()
+        val apps = mobile?.optJSONObject("apps")
+        val bypassCaptive = mobile?.optBoolean("bypass_captive_portal", true) ?: true
         val mode = apps?.optString("mode") ?: "all"
         // Each mode keeps its own list (src/settings.rs); "packages" is the old shared one.
         fun list(name: String) = apps?.optJSONArray(name)?.let { l -> (0 until l.length()).map { l.getString(it) } }.orEmpty()
@@ -125,6 +155,11 @@ class DuorayVpnService : VpnService() {
             if (added > 0) return
         }
         builder.addDisallowedApplication(packageName)
+        if (bypassCaptive) {
+            for (pkg in CAPTIVE_PORTAL_PACKAGES) {
+                runCatching { builder.addDisallowedApplication(pkg) }
+            }
+        }
         if (mode == "bypass") packages.forEach { pkg -> runCatching { builder.addDisallowedApplication(pkg) } }
     }
 
@@ -148,6 +183,7 @@ class DuorayVpnService : VpnService() {
 
     private fun shutdown() {
         // Rust first: it must not hand a closed descriptor to a new xray.
+        markActive(false)
         val old = tun
         tun = null
         proxyUp = false
@@ -280,9 +316,17 @@ class DuorayVpnService : VpnService() {
         // Must match TUN_MTU in src/service.rs.
         private const val MTU = 1500
         private const val ADDRESS = "172.19.0.1"
+        private const val ADDRESS_V6 = "fdfe:dcba:9876::1"
 
         // Queries go through the tunnel like any other traffic.
         private const val DNS = "1.1.1.1"
+        private const val DNS_V6 = "2606:4700:4700::1111"
+
+        private val CAPTIVE_PORTAL_PACKAGES = listOf(
+            "com.android.captiveportallogin",
+            "com.google.android.captiveportallogin",
+            "com.android.networkstack.captiveportallogin",
+        )
 
         // src/service.rs NO_TUN: the service runs, xray has no TUN.
         private const val NO_TUN = -2

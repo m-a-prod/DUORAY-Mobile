@@ -110,6 +110,11 @@ const FAILOVER_CHECKS: usize = 5;
 /// Whether Android leaves DUORAY alone in the background (Android reports it
 /// on every return to the app).
 static BATTERY_UNRESTRICTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Whether Android 12+ allows exact wake-up alarms for background subscription refresh.
+static EXACT_ALARM_GRANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Whether this OEM (Xiaomi, Realme, Honor, Samsung, etc.) restricts background autostart.
+static OEM_AUTOSTART_REQUIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OEM_AUTOSTART_GRANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Android 17's local network permission, for the hotspot proxy.
 static LOCAL_NETWORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -137,6 +142,39 @@ pub fn set_local_network(granted: bool) {
 pub fn set_battery_unrestricted(on: bool) {
     BATTERY_UNRESTRICTED.store(on, std::sync::atomic::Ordering::Relaxed);
     let _ = slint::invoke_from_event_loop(|| with_app(|app| app.render_settings()));
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_exact_alarm_granted(granted: bool) {
+    EXACT_ALARM_GRANTED.store(granted, std::sync::atomic::Ordering::Relaxed);
+    let _ = slint::invoke_from_event_loop(|| with_app(|app| app.render_settings()));
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_oem_autostart(required: bool, granted: bool) {
+    OEM_AUTOSTART_REQUIRED.store(required, std::sync::atomic::Ordering::Relaxed);
+    OEM_AUTOSTART_GRANTED.store(granted, std::sync::atomic::Ordering::Relaxed);
+    let _ = slint::invoke_from_event_loop(|| with_app(|app| app.render_settings()));
+}
+
+/// Activity came back to the foreground (`onStart`): merge any background
+/// subscription updates immediately and trigger due refreshes without waiting
+/// for the 60-second poll tick.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn on_app_foregrounded() {
+    let _ = slint::invoke_from_event_loop(|| {
+        with_app(|app| {
+            let changed = subscriptions::merge(&mut app.store, &mut app.settings, &mut subscriptions::pending());
+            if changed || std::mem::take(&mut app.background_changed) {
+                app.follow_moved();
+                app.forget_dead_rules();
+                app.render_all();
+            }
+            if app.editing.is_none() {
+                app.refresh_stale();
+            }
+        })
+    });
 }
 
 /// The system Back (Android's OnBackInvokedCallback): closes what is open.
@@ -272,6 +310,7 @@ pub fn run(setup: impl FnOnce(&AppWindow)) -> Result<(), slint::PlatformError> {
         app.apply_appearance();
         app.render_all();
         app.refresh_stale();
+        subscriptions::reschedule(&app.store.subscriptions, &app.refresh_tried, &app.settings.subscription_hours);
         app.start_support();
     });
     // "Подключаться при запуске": the last server, a moment after start.
@@ -602,6 +641,39 @@ fn wire(ui: &AppWindow) {
         app.save_settings();
         app.render_header();
         app.refresh_stale();
+        subscriptions::reschedule(&app.store.subscriptions, &app.refresh_tried, &app.settings.subscription_hours);
+    }));
+    a.on_set_bypass_captive_portal(|on| with_app(|app| {
+        app.settings.bypass_captive_portal = on;
+        app.save_settings();
+        app.render_networks();
+        service::rebuild_tun();
+    }));
+    a.on_set_health_watchdog(|on| with_app(|app| {
+        app.settings.health_watchdog = on;
+        service::set_health_watchdog(on, app.settings.xray_ram_limit_mb);
+        app.save_settings();
+        app.render_settings();
+    }));
+    a.on_set_xray_ram_limit(|mb| with_app(|app| {
+        app.settings.xray_ram_limit_mb = mb.clamp(0, 1024) as u32;
+        service::set_health_watchdog(app.settings.health_watchdog, app.settings.xray_ram_limit_mb);
+        app.save_settings();
+        app.render_settings();
+    }));
+    a.on_set_ipv6_mode(|code| with_app(|app| {
+        let mode = crate::ipv6::Ipv6Mode::from_code(code);
+        app.settings.ipv6 = mode;
+        app.save_settings();
+        app.render_settings();
+        if crate::ipv6::set_mode(mode) {
+            service::rebuild_tun();
+        }
+    }));
+    a.on_set_follow_core_requirements(|on| with_app(|app| {
+        app.settings.follow_core_requirements = on;
+        app.save_settings();
+        app.render_settings();
     }));
     a.on_set_sub_id_mode(|m| {
         with_app(|app| {
@@ -754,7 +826,7 @@ impl App {
 
     fn save_store(&mut self) {
         let mut updates = subscriptions::pending();
-        self.background_changed |= subscriptions::merge(&mut self.store, &mut updates);
+        self.background_changed |= subscriptions::merge(&mut self.store, &mut self.settings, &mut updates);
         // Pins, the theme and the last server show in the home screen widgets.
         crate::widgets::write(&self.host.data, &self.store);
         if let Err(e) = self.store.save(&self.host.store()) {
@@ -1070,6 +1142,7 @@ impl App {
         st.set_ru_direct(simple.ru_direct);
         st.set_whitelist_direct(simple.whitelist_direct);
         st.set_lan_direct(simple.lan_direct);
+        st.set_bypass_captive_portal(self.settings.bypass_captive_portal);
     }
 
     fn render_settings(&self) {
@@ -1094,6 +1167,13 @@ impl App {
         st.set_reserve_count(self.reserve_keys().len() as i32);
         st.set_failover_secs(self.settings.failover_secs as i32);
         st.set_battery_unrestricted(BATTERY_UNRESTRICTED.load(std::sync::atomic::Ordering::Relaxed));
+        st.set_exact_alarm_granted(EXACT_ALARM_GRANTED.load(std::sync::atomic::Ordering::Relaxed));
+        st.set_oem_autostart_required(OEM_AUTOSTART_REQUIRED.load(std::sync::atomic::Ordering::Relaxed));
+        st.set_oem_autostart_granted(OEM_AUTOSTART_GRANTED.load(std::sync::atomic::Ordering::Relaxed));
+        st.set_health_watchdog(self.settings.health_watchdog);
+        st.set_xray_ram_limit(self.settings.xray_ram_limit_mb as i32);
+        st.set_ipv6_mode(self.settings.ipv6.code());
+        st.set_follow_core_requirements(self.settings.follow_core_requirements);
         let share = &self.settings.share;
         st.set_tunnel_mode(self.settings.tunnel.code());
         st.set_share_enabled(share.enabled);
@@ -1216,8 +1296,9 @@ impl App {
 
     /// Poll traffic counters and keep the displayed exit country current.
     fn poll(&mut self) {
-        let changed = subscriptions::merge(&mut self.store, &mut subscriptions::pending());
+        let changed = subscriptions::merge(&mut self.store, &mut self.settings, &mut subscriptions::pending());
         if changed || std::mem::take(&mut self.background_changed) {
+            self.save_settings();
             self.follow_moved();
             self.forget_dead_rules();
             self.render_all();
@@ -1632,6 +1713,12 @@ impl App {
                 if self.pinging {
                     self.stop_ping();
                 }
+                let target = service::network_target().or_else(|| self.store.settings.last_server.clone());
+                if let Some(key) = &target
+                    && self.ensure_core_for_key(key, false)
+                {
+                    return;
+                }
                 service::connect(self.store.settings.last_server.clone())
             }
             Status::Connecting | Status::On => service::disconnect(),
@@ -1671,6 +1758,9 @@ impl App {
         self.render_servers();
         self.render_connection();
         if self.store.settings.switch_on_select {
+            if matches!(self.conn.status, Status::On | Status::Connecting) && self.ensure_core_for_key(&key, true) {
+                return;
+            }
             service::switch_if_connected(&key);
         }
     }
@@ -1691,25 +1781,42 @@ impl App {
             return;
         }
         let (url, fallback) = (sub.url.clone(), sub.info.fallback_url.clone());
+        let had_json = subscriptions::has_json_profiles(sub);
+        let prev_count = sub.servers.len();
         let settings = &self.store.settings;
-        let headers = mobile_headers(identity::subscription_headers(&settings.happ, &self.host.device(), settings.send_device_info, &sub.identity));
+        let core_ver = crate::core::active_version(&self.host.xray, &self.host.data, self.settings.core.as_deref());
+        let headers = mobile_headers(
+            identity::subscription_headers(&settings.happ, &self.host.device(), settings.send_device_info, &sub.identity),
+            core_ver.as_deref(),
+        );
         // Connected: through the tunnel first (the direct path may be what
         // is blocked, as with mobile whitelists), then directly.
         let proxy = self.conn.link.as_ref().map(service::Link::proxy_url);
         self.render_header();
         self.render_status();
         std::thread::spawn(move || {
-            let result = subscriptions::fetch(&url, fallback.as_deref(), &headers, proxy.as_deref());
+            let outcome = subscriptions::fetch_checked(&url, fallback.as_deref(), &headers, proxy.as_deref(), had_json, prev_count);
             later(move |app| {
                 app.refreshing.remove(&id);
-                if let Err(e) = &result {
-                    crate::diag::auto_online("subscription", e);
-                }
+                let result = match outcome {
+                    Ok(o) => {
+                        if let Some(bounds) = o.core_bounds {
+                            app.settings.subscription_core_bounds.insert(id.clone(), bounds);
+                            app.save_settings();
+                        }
+                        Ok(o.fetched)
+                    }
+                    Err(e) => {
+                        crate::diag::auto_online("subscription", &e);
+                        Err(e)
+                    }
+                };
                 app.store.apply(&id, result);
                 app.save_store();
                 app.follow_moved();
                 app.forget_dead_rules();
                 app.render_all();
+                subscriptions::reschedule(&app.store.subscriptions, &app.refresh_tried, &app.settings.subscription_hours);
             });
         });
     }
@@ -1910,6 +2017,7 @@ impl App {
         let Some(id) = self.sub().filter(|s| !s.is_manual()).map(|s| s.id.clone()) else { return };
         self.store.remove(&id);
         self.settings.subscription_hours.remove(&id);
+        self.settings.subscription_core_bounds.remove(&id);
         self.save_settings();
         if self.store.settings.last_server.as_deref().is_some_and(|k| servers::find(&self.store, k).is_none()) {
             self.store.settings.last_server = None;
@@ -1918,6 +2026,7 @@ impl App {
         self.save_store();
         self.forget_dead_rules();
         self.render_all();
+        subscriptions::reschedule(&self.store.subscriptions, &self.refresh_tried, &self.settings.subscription_hours);
     }
 
     // ── Routing ────────────────────────────────────────────────
@@ -2112,11 +2221,17 @@ fn prefill(text: String) {
 /// desktop's). A User-Agent typed by hand or Happ's stays as it is.
 const USER_AGENT: &str = concat!("Duoray/", env!("CARGO_PKG_VERSION"));
 
-fn mobile_headers(mut headers: Vec<(String, String)>) -> Vec<(String, String)> {
+fn mobile_headers(mut headers: Vec<(String, String)>, xray_core: Option<&str>) -> Vec<(String, String)> {
     for (key, value) in &mut headers {
         if key == "User-Agent" && value == identity::DUORAY_USER_AGENT {
             *value = USER_AGENT.to_string();
         }
+    }
+    if let Some(ver) = xray_core
+        && !ver.is_empty()
+        && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-xray-core"))
+    {
+        headers.push(("x-xray-core".to_string(), ver.to_string()));
     }
     headers
 }

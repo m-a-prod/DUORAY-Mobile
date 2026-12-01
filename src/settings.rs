@@ -6,13 +6,40 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::ipv6::Ipv6Mode;
 use crate::netpolicy::NetworkPolicy;
+
+/// Provider-declared compatible Xray-core version bounds (`mxray-min/max-core-version`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoreBounds {
+    pub min: Option<String>,
+    pub max: Option<String>,
+}
+
+impl CoreBounds {
+    pub fn is_empty(&self) -> bool {
+        self.min.is_none() && self.max.is_none()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MobileSettings {
     /// Missing entry uses the panel interval; zero disables automatic refresh.
     pub subscription_hours: std::collections::HashMap<String, u32>,
+    /// Per-subscription Xray-core version bounds advertised by the panel.
+    pub subscription_core_bounds: std::collections::HashMap<String, CoreBounds>,
+    /// Follow `mxray-min/max-core-version` headers when connecting.
+    pub follow_core_requirements: bool,
+    /// Exclude Android's captive portal login app so public Wi-Fi sign-in pages open.
+    pub bypass_captive_portal: bool,
+    /// Local Xray API health watchdog (no external probes).
+    pub health_watchdog: bool,
+    /// Restart Xray if its RSS exceeds this threshold in MB (0 disables).
+    pub xray_ram_limit_mb: u32,
+    /// IPv6 handling for the VPN TUN: Off, Auto (probe-gated), or On.
+    pub ipv6: Ipv6Mode,
     pub sort_by_ping: bool,
     pub policy: NetworkPolicy,
     pub apps: AppRules,
@@ -164,6 +191,12 @@ impl Default for MobileSettings {
             disconnect_on_wifi: false,
             keep_connected: false,
             subscription_hours: Default::default(),
+            subscription_core_bounds: Default::default(),
+            follow_core_requirements: true,
+            bypass_captive_portal: true,
+            health_watchdog: true,
+            xray_ram_limit_mb: 0,
+            ipv6: Ipv6Mode::Auto,
             sort_by_ping: false,
             live_ping: true,
             kill_switch: false,

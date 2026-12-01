@@ -183,6 +183,98 @@ pub fn parse_version(output: &str) -> Option<String> {
     output.lines().find_map(|l| l.trim().strip_prefix("Xray ")).and_then(|rest| rest.split_whitespace().next()).map(String::from)
 }
 
+/// Parses numeric version components ("v26.10.21" or "26.10.21" -> `[26, 10, 21]`).
+pub fn parse_version_parts(raw: &str) -> Option<Vec<u32>> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split('-').next()?;
+    let parts: Option<Vec<u32>> = core.split('.').map(|p| p.parse::<u32>().ok()).collect();
+    parts.filter(|v| !v.is_empty())
+}
+
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_version_parts(a), parse_version_parts(b)) {
+        (Some(pa), Some(pb)) => {
+            let len = pa.len().max(pb.len());
+            for i in 0..len {
+                let ord = pa.get(i).copied().unwrap_or(0).cmp(&pb.get(i).copied().unwrap_or(0));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        }
+        _ => a.cmp(b),
+    }
+}
+
+/// Inclusive range check for `mxray-min-core-version` / `mxray-max-core-version`.
+pub fn version_in_range(version: &str, min: Option<&str>, max: Option<&str>) -> bool {
+    if parse_version_parts(version).is_none() {
+        return true;
+    }
+    if let Some(lo) = min.filter(|s| parse_version_parts(s).is_some())
+        && compare_versions(version, lo) == std::cmp::Ordering::Less
+    {
+        return false;
+    }
+    if let Some(hi) = max.filter(|s| parse_version_parts(s).is_some())
+        && compare_versions(version, hi) == std::cmp::Ordering::Greater
+    {
+        return false;
+    }
+    true
+}
+
+/// Known broken Xray releases (splithttp crash) skipped when auto-selecting a release.
+const BROKEN_RELEASES: &[&str] = &["v26.10.31", "v26.11.9"];
+
+/// Newest installed core matching `[min, max]`.
+pub fn best_installed_in_range(data: &Path, min: Option<&str>, max: Option<&str>) -> Option<String> {
+    let mut tags: Vec<String> = installed(data)
+        .into_iter()
+        .filter(|t| version_in_range(t, min, max))
+        .collect();
+    tags.sort_by(|a, b| compare_versions(b, a));
+    tags.into_iter().next()
+}
+
+/// Newest upstream release matching `[min, max]` (prefers stable, non-broken releases).
+pub fn best_release_in_range(releases: &[Release], min: Option<&str>, max: Option<&str>) -> Option<String> {
+    let mut matching: Vec<&Release> = releases
+        .iter()
+        .filter(|r| version_in_range(&r.tag, min, max))
+        .collect();
+    matching.sort_by(|a, b| {
+        let a_broken = BROKEN_RELEASES.contains(&a.tag.as_str());
+        let b_broken = BROKEN_RELEASES.contains(&b.tag.as_str());
+        a_broken
+            .cmp(&b_broken)
+            .then_with(|| a.prerelease.cmp(&b.prerelease))
+            .then_with(|| compare_versions(&b.tag, &a.tag))
+    });
+    matching.first().map(|r| r.tag.clone())
+}
+
+static BUNDLED_VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Version of the bundled xray binary (`"26.10.21"`), cached for the process.
+pub fn bundled_version(bundled_xray: &Path) -> Option<String> {
+    BUNDLED_VERSION
+        .get_or_init(|| {
+            let out = std::process::Command::new(bundled_xray).arg("version").output().ok()?;
+            parse_version(&String::from_utf8_lossy(&out.stdout))
+        })
+        .clone()
+}
+
+/// Version of the currently active xray core (selected release tag or bundled binary).
+pub fn active_version(bundled_xray: &Path, data: &Path, selected: Option<&str>) -> Option<String> {
+    if let Some(tag) = selected.filter(|t| executable(data, t).is_file()) {
+        return Some(tag.trim_start_matches(['v', 'V']).to_string());
+    }
+    bundled_version(bundled_xray)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +299,20 @@ mod tests {
         assert_eq!(parse_dgst("SHA2-256= nothex"), None);
         assert_eq!(parse_version("Xray 26.10.31 (Xray, Penetrates Everything.) a4a3dff (go1.27.3 android/arm64)\n"), Some("26.10.31".into()));
         assert!(valid_tag("v1.8.24") && !valid_tag("../etc") && !valid_tag("1.0"));
+    }
+
+    #[test]
+    fn core_version_ranges_and_selection() {
+        assert!(version_in_range("26.10.21", Some("26.10.10"), Some("v26.12.31")));
+        assert!(!version_in_range("26.9.1", Some("26.10.10"), None));
+        assert!(!version_in_range("27.1.0", None, Some("26.12.31")));
+        let releases = vec![
+            Release { tag: "v26.11.9".into(), prerelease: false, date: "2026-11-09".into(), size: 10 },
+            Release { tag: "v26.10.31".into(), prerelease: false, date: "2026-10-31".into(), size: 10 },
+            Release { tag: "v26.10.21".into(), prerelease: false, date: "2026-10-21".into(), size: 10 },
+            Release { tag: "v26.10.25-beta".into(), prerelease: true, date: "2026-10-25".into(), size: 10 },
+        ];
+        // Skips known-broken v26.11.9 & v26.10.31 and prefers stable v26.10.21 over beta.
+        assert_eq!(best_release_in_range(&releases, Some("26.10.10"), Some("26.12.0")), Some("v26.10.21".into()));
     }
 }

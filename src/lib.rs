@@ -9,6 +9,7 @@ mod diag;
 mod exit;
 mod flags;
 mod grpc;
+mod ipv6;
 mod netpolicy;
 mod ping;
 mod platform;
@@ -51,6 +52,23 @@ pub fn toggle() {
         .and_then(|h| duoray_core::store::Store::load(&h.store()).ok())
         .and_then(|s| s.settings.last_server);
     service::connect(last);
+}
+
+/// Called from Android's BootReceiver on BOOT_COMPLETED or MY_PACKAGE_REPLACED.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn auto_connect_on_boot(recover_after_update: bool) {
+    let snapshot = service::snapshot();
+    if matches!(snapshot.status, service::Status::On | service::Status::Connecting) {
+        return;
+    }
+    let Some(host) = service::host() else { return };
+    let Ok(store) = duoray_core::store::Store::load(&host.store()) else { return };
+    if !recover_after_update && !store.settings.autoconnect {
+        return;
+    }
+    if store.settings.last_server.is_some() {
+        service::connect(store.settings.last_server);
+    }
 }
 
 /// A pinned server tapped in a home screen widget: chosen as by hand in

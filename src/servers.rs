@@ -172,7 +172,7 @@ pub fn update_interval_secs(sub: &Subscription, hours: Option<u32>) -> u64 {
 }
 
 /// An update that failed is not asked for again sooner than this.
-const UPDATE_RETRY: u64 = 10 * 60;
+pub const UPDATE_RETRY: u64 = 10 * 60;
 
 /// The subscriptions to update now without being asked: the panel's
 /// interval has passed since the last update, and the last try (`tried`,
@@ -185,6 +185,20 @@ pub fn due_for_update(subs: &[Subscription], tried: &std::collections::HashMap<S
         .filter(|s| tried.get(&s.id).is_none_or(|t| now.saturating_sub(*t) >= UPDATE_RETRY))
         .map(|s| s.id.clone())
         .collect()
+}
+
+/// Earliest Unix timestamp (seconds) when any enabled non-manual subscription
+/// will next be due for automatic refresh, or `None` when none are enabled.
+pub fn next_refresh_at(subs: &[Subscription], tried: &std::collections::HashMap<String, u64>, hours: &std::collections::HashMap<String, u32>, now: u64) -> Option<u64> {
+    subs.iter()
+        .filter(|s| !s.is_manual() && hours.get(&s.id) != Some(&0))
+        .map(|s| {
+            let interval = update_interval_secs(s, hours.get(&s.id).copied());
+            let base = s.updated_at.map_or(now, |t| t.saturating_add(interval));
+            let retry = tried.get(&s.id).map_or(0, |t| t.saturating_add(UPDATE_RETRY));
+            base.max(retry)
+        })
+        .min()
 }
 
 pub fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
@@ -340,6 +354,10 @@ mod tests {
         assert_eq!(due_for_update(&subs, &tried, &Default::default(), now), ["new"]);
         tried.insert("hourly".to_string(), now - UPDATE_RETRY);
         assert_eq!(due_for_update(&subs, &tried, &Default::default(), now), ["hourly", "new"]);
+        // next_refresh_at picks the earliest non-disabled subscription and respects failure retry.
+        assert_eq!(next_refresh_at(&subs, &Default::default(), &Default::default(), now), Some(now - 100));
+        let disabled: std::collections::HashMap<String, u32> = [("hourly".into(), 0), ("fresh".into(), 0), ("new".into(), 0), ("daily".into(), 0)].into();
+        assert_eq!(next_refresh_at(&subs, &Default::default(), &disabled, now), None);
     }
 
     #[test]

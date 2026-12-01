@@ -42,6 +42,10 @@ pub struct Exit {
 }
 
 impl Xray {
+    pub fn pid(&self) -> libc::pid_t {
+        self.pid
+    }
+
     pub fn stop(self) {
         self.stopping.store(true, Ordering::SeqCst);
         if self.exited.load(Ordering::SeqCst) {
@@ -82,6 +86,23 @@ impl Xray {
             }
         }
     }
+}
+
+/// Resident memory of `pid` in megabytes, from `/proc/<pid>/status`.
+pub fn rss_mb(pid: libc::pid_t) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    parse_vm_rss_mb(&status)
+}
+
+pub(crate) fn parse_vm_rss_mb(status: &str) -> Option<u64> {
+    let kb: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kb / 1024)
 }
 
 /// Starts xray on `tun_fd`, or with no TUN at all («Прокси»). `on_exit`

@@ -218,6 +218,9 @@ impl Service {
         // No window to publish the full line: the shade gets a plain one.
         if !crate::status::window_open() {
             crate::status::background(self.snapshot(), self.host.clone());
+        } else if self.status == Status::On {
+            // Even with the window open, run the local health watchdog per active link.
+            crate::status::ensure_watcher(self.snapshot());
         }
     }
 
@@ -307,6 +310,46 @@ static KILL_SWITCH: AtomicBool = AtomicBool::new(false);
 /// MobileSettings::connect_off_wifi and ::disconnect_on_wifi.
 static CONNECT_OFF_WIFI: AtomicBool = AtomicBool::new(false);
 static DISCONNECT_ON_WIFI: AtomicBool = AtomicBool::new(false);
+static HEALTH_WATCHDOG: AtomicBool = AtomicBool::new(true);
+static XRAY_RAM_LIMIT_MB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_health_watchdog(on: bool, ram_limit_mb: u32) {
+    HEALTH_WATCHDOG.store(on, Ordering::Relaxed);
+    XRAY_RAM_LIMIT_MB.store(ram_limit_mb, Ordering::Relaxed);
+}
+
+pub fn health_watchdog_config() -> (bool, u32) {
+    (HEALTH_WATCHDOG.load(Ordering::Relaxed), XRAY_RAM_LIMIT_MB.load(Ordering::Relaxed))
+}
+
+/// Resident memory (MB) of the currently running xray child process.
+pub fn xray_rss_mb() -> Option<u64> {
+    let pid = lock().xray.as_ref().map(Xray::pid)?;
+    tunnel::rss_mb(pid)
+}
+
+/// Softly restarts xray on the existing TUN when the local health watchdog
+/// detects an unresponsive gRPC API or RSS exceeding the configured threshold.
+pub fn watchdog_restart(why: &str) {
+    let attempt = {
+        let mut s = lock();
+        if s.status != Status::On || s.tun.is_none() {
+            return;
+        }
+        s.restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
+        if s.restarts.len() >= 3 {
+            crate::diag::log(format!("watchdog restart skipped (limit reached): {why}"));
+            return;
+        }
+        s.restarts.push(Instant::now());
+        s.launched = None;
+        s.attempt
+    };
+    log::warn!("xray watchdog restart: {why}");
+    crate::diag::log(format!("xray watchdog restart: {why}"));
+    crate::diag::auto("xray_watchdog", why);
+    std::thread::spawn(move || launch(attempt));
+}
 
 pub fn set_connect_off_wifi(on: bool, disconnect_on_wifi: bool) {
     CONNECT_OFF_WIFI.store(on, Ordering::Relaxed);
@@ -348,6 +391,8 @@ pub fn init(host: Host) {
         crate::status::set_quiet(settings.quiet_notification);
         set_kill_switch(settings.kill_switch);
         set_connect_off_wifi(settings.connect_off_wifi, settings.disconnect_on_wifi);
+        set_health_watchdog(settings.health_watchdog, settings.xray_ram_limit_mb);
+        crate::ipv6::set_mode(settings.ipv6);
         tunnel::select_core(settings.core.as_deref().map(|tag| crate::core::executable(&host.data, tag)));
         s.policy = settings.policy;
         s.apps = settings.apps;
@@ -847,8 +892,12 @@ pub fn on_network(net: NetworkEnv) {
         crate::diag::log(format!("network: {:?}", net.kind));
         let blip = net.kind == NetKind::Offline;
         let same = net.kind == s.online.kind && (net.ssid.is_none() || net.ssid == s.online.ssid);
+        let came_online = s.net.kind == NetKind::Offline && net.kind != NetKind::Offline;
         s.net = net.clone();
         s.notify();
+        if came_online && !crate::status::window_open() {
+            crate::app::subscriptions::maybe_refresh_in_background();
+        }
         // A moment offline (switching networks, a VPN coming up) changes
         // nothing; nor does the same Wi-Fi coming back, with or without its
         // name (Android hides it in some reports).

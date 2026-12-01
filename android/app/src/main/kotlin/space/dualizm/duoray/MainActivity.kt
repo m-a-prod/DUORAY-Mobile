@@ -36,6 +36,7 @@ class MainActivity : NativeActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         Native.boot(this)
         SubscriptionJob.schedule(this)
+        SubscriptionAlarm.restore(this)
         NetworkWatcher.start(applicationContext)
         super.onCreate(savedInstanceState)
         preferHighRefreshRate()
@@ -132,14 +133,25 @@ class MainActivity : NativeActivity() {
         controller.isAppearanceLightNavigationBars = light
     }
 
-    /** "vpn" (always-on lives there), "location", or "app" (this app's permissions). */
+    /** "vpn", "location", "alarms", "autostart", or "app" (this app's permissions). */
     fun openSettings(which: String) = runOnUiThread {
-        val intent = when (which) {
-            "vpn" -> Intent(Settings.ACTION_VPN_SETTINGS)
-            "location" -> Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
-            else -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        when (which) {
+            "autostart" -> OemAutostart.openSettings(this)
+            "alarms" -> {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+                    }.onFailure {
+                        runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
+                    }
+                }
+            }
+            "vpn" -> runCatching { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+            "location" -> runCatching { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+            else -> runCatching {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
         }
-        runCatching { startActivity(intent) }
     }
 
     /** «Виджеты» in the settings: the launcher's own dialog puts one on the home screen. */
@@ -267,6 +279,8 @@ class MainActivity : NativeActivity() {
         super.onResume()
         reportWifiAccess()
         reportBattery()
+        Native.exactAlarmGranted(SubscriptionAlarm.canScheduleExact(this))
+        Native.oemAutostart(OemAutostart.required(), OemAutostart.granted(this))
         Native.localNetwork(localNetworkGranted())
         val apk = pendingApk ?: return
         if (Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()) installApk(apk) else pendingApk = null

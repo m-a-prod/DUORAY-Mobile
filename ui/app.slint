@@ -205,6 +205,7 @@ export global AppState {
     in property <bool> ru-direct;
     in property <bool> whitelist-direct;
     in property <bool> lan-direct: true;
+    in property <bool> bypass-captive-portal: true;
     in property <bool> apps-loading;
     // Settings.
     in property <[ThemeSwatch]> themes;
@@ -263,6 +264,18 @@ export global AppState {
     in property <float> update-progress: -1;
     // Android leaves DUORAY alone in the background (battery optimization off).
     in property <bool> battery-unrestricted: true;
+    // Exact wake-up alarms for background subscription refresh (Android 12+).
+    in property <bool> exact-alarm-granted: true;
+    // OEM autostart restriction (Xiaomi, Realme, Honor, Samsung, etc.).
+    in property <bool> oem-autostart-required;
+    in property <bool> oem-autostart-granted: true;
+    // Local Xray health watchdog and optional RAM threshold (MB, 0 = off).
+    in property <bool> health-watchdog: true;
+    in property <int> xray-ram-limit;
+    // IPv6 mode: 0 Off, 1 Auto, 2 On.
+    in property <int> ipv6-mode: 1;
+    // Follow provider `mxray-min/max-core-version` headers when connecting.
+    in property <bool> follow-core-requirements: true;
     in property <bool> quiet-notification;
     in property <bool> kill-switch;
     in property <bool> connect-off-wifi;
@@ -376,6 +389,11 @@ export global Actions {
     callback happ-new-ids();
     callback happ-new-device();
     callback set-sub-hours(int);
+    callback set-bypass-captive-portal(bool);
+    callback set-health-watchdog(bool);
+    callback set-xray-ram-limit(int);
+    callback set-ipv6-mode(int);
+    callback set-follow-core-requirements(bool);
     callback set-sub-id-mode(int);
     callback set-sub-hwid(string);
     callback sub-random-hwid();
@@ -1541,6 +1559,15 @@ component RoutingPage inherits Rectangle {
                                 Actions.set-direct(2, on);
                             }
                         }
+                        Divider { }
+                        ToggleRow {
+                            title: "Вход в публичный Wi-Fi";
+                            hint: "Пропускать страницы авторизации Wi-Fi (метро, аэропорты, кафе) мимо VPN.";
+                            checked: AppState.bypass-captive-portal;
+                            toggled(on) => {
+                                Actions.set-bypass-captive-portal(on);
+                            }
+                        }
                     }
                 }
                 HorizontalLayout {
@@ -2211,6 +2238,7 @@ component SettingsPage inherits Rectangle {
                 Card {
                     VerticalLayout {
                         padding: 12px;
+                        padding-bottom: 40px;
                         spacing: 14px;
                         VerticalLayout {
                             spacing: 8px;
@@ -2236,6 +2264,118 @@ component SettingsPage inherits Rectangle {
                                 Rectangle {
                                     horizontal-stretch: 1;
                                 }
+                            }
+                        }
+                        if !AppState.exact-alarm-granted: VerticalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Точные будильники";
+                                font-size: Theme.fs-body;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "Нужны, чтобы подписки обновлялись в фоне по расписанию, даже когда телефон спит (режим Doze).";
+                                font-size: Theme.fs-caption;
+                                color: Theme.warn;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                Button {
+                                    text: "Разрешить";
+                                    primary: true;
+                                    clicked => {
+                                        Actions.open-settings("alarms");
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        if AppState.oem-autostart-required: VerticalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Автозапуск в системе";
+                                font-size: Theme.fs-body;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: AppState.oem-autostart-granted ? "Разрешено: прошивка не блокирует запуск DUORAY в фоне." : "Прошивка телефона может блокировать автообновление подписок и восстановление VPN в фоне. Включите автозапуск для DUORAY.";
+                                font-size: Theme.fs-caption;
+                                color: AppState.oem-autostart-granted ? Theme.muted : Theme.warn;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                Button {
+                                    text: "Открыть настройки";
+                                    clicked => {
+                                        Actions.open-settings("autostart");
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "IPv6";
+                                font-size: Theme.fs-body;
+                                font-weight: 600;
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                for label[i] in ["Выкл.", "Авто", "Вкл."]: Segment {
+                                    text: label;
+                                    active: AppState.ipv6-mode == i;
+                                    clicked => {
+                                        Actions.set-ipv6-mode(i);
+                                    }
+                                }
+                            }
+                            Text {
+                                text: AppState.ipv6-mode == 0 ? "Только IPv4: не использует IPv6 внутри VPN." : AppState.ipv6-mode == 1 ? "Авто: включает IPv6 в туннеле, только если в текущей сети IPv6 действительно работает." : "Всегда добавлять IPv6-маршруты в туннель.";
+                                font-size: Theme.fs-caption;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                        ToggleRow {
+                            title: "Контроль ядра";
+                            hint: "Локально следит за откликом Xray и мягко перезапускает ядро при зависании, не разрывая VPN. Внешние запросы не отправляет.";
+                            checked: AppState.health-watchdog;
+                            toggled(on) => {
+                                Actions.set-health-watchdog(on);
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Лимит памяти Xray";
+                                font-size: Theme.fs-body;
+                                font-weight: 600;
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                for opt in [
+                                    { label: "Выкл.", mb: 0 },
+                                    { label: "150 МБ", mb: 150 },
+                                    { label: "200 МБ", mb: 200 },
+                                    { label: "300 МБ", mb: 300 },
+                                ]: Segment {
+                                    text: opt.label;
+                                    active: AppState.xray-ram-limit == opt.mb;
+                                    clicked => {
+                                        Actions.set-xray-ram-limit(opt.mb);
+                                    }
+                                }
+                            }
+                            Text {
+                                text: AppState.xray-ram-limit == 0 ? "Перезапуск по памяти выключен." : "Если Xray займёт больше " + AppState.xray-ram-limit + " МБ, ядро мягко перезапустится, чтобы система не убила VPN.";
+                                font-size: Theme.fs-caption;
+                                color: Theme.muted;
+                                wrap: word-wrap;
                             }
                         }
                         ToggleRow {
@@ -2882,6 +3022,19 @@ component CoresPage inherits Rectangle {
                     font-size: Theme.fs-caption;
                     color: Theme.muted;
                     wrap: word-wrap;
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 12px;
+                        ToggleRow {
+                            title: "Требования подписки к ядру";
+                            hint: "Если подписка указывает совместимый диапазон версий Xray, DUORAY сам подберёт и при необходимости скачает подходящее ядро.";
+                            checked: AppState.follow-core-requirements;
+                            toggled(on) => {
+                                Actions.set-follow-core-requirements(on);
+                            }
+                        }
+                    }
                 }
                 if AppState.cores-error != "": Text {
                     text: AppState.cores-error;

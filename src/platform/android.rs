@@ -13,7 +13,7 @@ use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JClass, JObject, JString, JValue};
 use jni::refs::{Global, Reference};
 use jni::strings::JNIStr;
-use jni::sys::{jboolean, jint};
+use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, JavaVM, jni_sig, jni_str};
 use slint::android::AndroidApp;
 
@@ -205,6 +205,10 @@ impl Platform for Android {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default()
     }
+
+    fn schedule_refresh(&self, next_at_ms: i64) {
+        call_static(jni_str!("scheduleRefresh"), &next_at_ms.to_string());
+    }
 }
 
 fn string(env: &Env, s: &JString) -> jni::errors::Result<String> {
@@ -384,6 +388,9 @@ pub extern "system" fn Java_space_dualizm_duoray_Native_batteryUnrestricted<'a>(
 pub extern "system" fn Java_space_dualizm_duoray_Native_visible<'a>(mut env: EnvUnowned<'a>, _class: JClass<'a>, on: jboolean) {
     env.with_env(|_env| -> jni::errors::Result<()> {
         crate::status::set_visible(on);
+        if on {
+            crate::app::on_app_foregrounded();
+        }
         Ok(())
     })
     .resolve::<ThrowRuntimeExAndDefault>()
@@ -431,5 +438,73 @@ pub extern "system" fn Java_space_dualizm_duoray_Native_subscriptionJobToken(_en
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_space_dualizm_duoray_Native_refreshSubscriptions(_env: EnvUnowned, _class: JClass, token: jint) -> jboolean {
-    crate::app::background_refresh(|| SUBSCRIPTION_JOB.load(std::sync::atomic::Ordering::Acquire) == token).is_ok()
+    matches!(
+        crate::app::background_refresh(|| SUBSCRIPTION_JOB.load(std::sync::atomic::Ordering::Acquire) == token),
+        Ok(true)
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_space_dualizm_duoray_Native_nextRefreshAtMs(_env: EnvUnowned, _class: JClass) -> jlong {
+    crate::app::subscriptions::next_refresh_at_ms()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_space_dualizm_duoray_Native_exactAlarmGranted<'a>(
+    mut env: EnvUnowned<'a>,
+    _class: JClass<'a>,
+    granted: jboolean,
+) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        crate::app::set_exact_alarm_granted(granted);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_space_dualizm_duoray_Native_oemAutostart<'a>(
+    mut env: EnvUnowned<'a>,
+    _class: JClass<'a>,
+    required: jboolean,
+    granted: jboolean,
+) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        crate::app::set_oem_autostart(required, granted);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_space_dualizm_duoray_Native_networkIpv6<'a>(
+    mut env: EnvUnowned<'a>,
+    _class: JClass<'a>,
+    has_ipv6: jboolean,
+    net_key: JString<'a>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let key = if net_key.is_null() { String::new() } else { string(env, &net_key)? };
+        crate::ipv6::set_network(has_ipv6, key);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_space_dualizm_duoray_Native_ipv6Enabled(_env: EnvUnowned, _class: JClass) -> jboolean {
+    crate::ipv6::effective_enabled()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_space_dualizm_duoray_Native_autoConnectOnBoot<'a>(
+    mut env: EnvUnowned<'a>,
+    _class: JClass<'a>,
+    recover_after_update: jboolean,
+) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        std::thread::spawn(move || crate::auto_connect_on_boot(recover_after_update));
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }

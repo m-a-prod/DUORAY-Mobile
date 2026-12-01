@@ -85,8 +85,26 @@ object Native {
         }
     }
 
+    @JvmStatic
+    fun scheduleRefresh(nextAtMs: String) {
+        val context = app ?: return
+        SubscriptionAlarm.schedule(context, nextAtMs.toLongOrNull() ?: 0L)
+    }
+
+    @JvmStatic
+    fun enqueueRefreshNow(@Suppress("UNUSED_PARAMETER") unused: String) {
+        val context = app ?: return
+        SubscriptionJob.enqueueNow(context)
+    }
+
     @JvmStatic external fun subscriptionJobToken(token: Int)
     @JvmStatic external fun refreshSubscriptions(token: Int): Boolean
+    @JvmStatic external fun nextRefreshAtMs(): Long
+    @JvmStatic external fun exactAlarmGranted(granted: Boolean)
+    @JvmStatic external fun oemAutostart(required: Boolean, granted: Boolean)
+    @JvmStatic external fun networkIpv6(hasIpv6: Boolean, netKey: String)
+    @JvmStatic external fun ipv6Enabled(): Boolean
+    @JvmStatic external fun autoConnectOnBoot(recoverAfterUpdate: Boolean)
 
     @JvmStatic external fun init(filesDir: String, nativeLibraryDir: String, deviceId: String, osVersion: String, model: String)
 

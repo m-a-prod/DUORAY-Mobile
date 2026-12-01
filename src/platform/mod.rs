@@ -49,6 +49,9 @@ pub trait Platform: Send + Sync {
     fn list_apps(&self) -> Vec<AppInfo> {
         Vec::new()
     }
+    /// Schedules the next wake-up alarm for background subscription refresh
+    /// (Unix ms; 0 cancels all alarms).
+    fn schedule_refresh(&self, _next_at_ms: i64) {}
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

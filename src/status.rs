@@ -185,9 +185,39 @@ pub fn publish(notice: Notice) {
     }
 }
 
+/// Starts the per-link watcher (health watchdog, RAM check, background stats,
+/// and periodic subscription refresh while VPN is running). Safe to repeat.
+pub fn ensure_watcher(snapshot: Snapshot) {
+    let (Status::On, Some(link)) = (snapshot.status, snapshot.link) else { return };
+    let server = snapshot.server.unwrap_or_default();
+    std::thread::spawn(move || {
+        let host = service::host();
+        let name = host
+            .as_ref()
+            .and_then(|h| Store::load(&h.store()).ok())
+            .and_then(|store| servers::name(&server, &store))
+            .unwrap_or_default();
+        start_poller(link, name, server);
+    });
+}
+
+fn start_poller(link: Link, server: String, key: String) {
+    {
+        let mut polled = POLLED.lock().unwrap_or_else(|e| e.into_inner());
+        if polled.as_ref() == Some(&link) {
+            return;
+        }
+        *polled = Some(link.clone());
+    }
+    poll(link.clone(), server, key);
+    let mut polled = POLLED.lock().unwrap_or_else(|e| e.into_inner());
+    if polled.as_ref() == Some(&link) {
+        *polled = None;
+    }
+}
+
 /// The status changed with the window closed: a plain notice now, and the
-/// poller for speeds and the exit country while connected. Called with the
-/// service locked: everything runs on its own thread.
+/// poller for speeds, health watchdog and background subscription refresh.
 pub fn background(snapshot: Snapshot, host: Option<Arc<Host>>) {
     std::thread::spawn(move || {
         let name = |key: &str| {
@@ -204,66 +234,120 @@ pub fn background(snapshot: Snapshot, host: Option<Arc<Host>>) {
             Status::Failed(e) => ("Ошибка подключения".to_string(), e.lines().next().unwrap_or_default().to_string()),
         };
         let key = snapshot.server.clone().unwrap_or_default();
-        publish(Notice { state: state_code(&snapshot.status), title, text, since_ms: since_ms(), key, ..Default::default() });
-        if let (Status::On, Some(link)) = (&snapshot.status, snapshot.link)
-            && BACKGROUND_STATS.load(Ordering::Relaxed)
-        {
-            {
-                let mut polled = POLLED.lock().unwrap_or_else(|e| e.into_inner());
-                if polled.as_ref() == Some(&link) {
-                    return;
-                }
-                *polled = Some(link.clone());
-            }
-            poll(link.clone(), server, snapshot.server.unwrap_or_default());
-            let mut polled = POLLED.lock().unwrap_or_else(|e| e.into_inner());
-            if polled.as_ref() == Some(&link) {
-                *polled = None;
-            }
+        publish(Notice { state: state_code(&snapshot.status), title, text, since_ms: since_ms(), key: key.clone(), ..Default::default() });
+        if let (Status::On, Some(link)) = (&snapshot.status, snapshot.link) {
+            start_poller(link, server, key);
         }
     });
 }
 
-/// While this link is up and the window closed: speeds every few seconds,
-/// the exit country until it is known.
+/// Local Xray health monitor (no external traffic): tracks consecutive local
+/// gRPC API probe failures so a frozen core is softly restarted on the same TUN.
+#[derive(Debug)]
+struct HealthMonitor {
+    threshold: u32,
+    failures: u32,
+}
+
+impl HealthMonitor {
+    fn new(threshold: u32) -> Self {
+        Self { threshold: threshold.max(1), failures: 0 }
+    }
+
+    /// Records one local probe outcome; returns true exactly when the failure
+    /// threshold is reached.
+    fn record(&mut self, ok: bool) -> bool {
+        if ok {
+            self.failures = 0;
+            false
+        } else {
+            self.failures += 1;
+            self.failures == self.threshold
+        }
+    }
+}
+
+/// While this link is up:
+/// - Background notification stats (when window closed, screen on, stats enabled)
+/// - Local Xray gRPC API health watchdog (every 15s, restarts after 3 failures)
+/// - Xray RAM limit watchdog (every 30s, restarts if RSS >= configured limit)
+/// - Live foreground-service subscription refresh check (every 5 min when window closed)
 fn poll(link: Link, server: String, key: String) {
     let mut traffic: Option<Traffic> = None;
     let mut exit: Option<(String, String)> = None;
     let mut traced: Option<Instant> = None;
+    let mut health = HealthMonitor::new(3);
+    let mut last_api_check = Instant::now();
+    let mut last_ram_check = Instant::now();
+    let mut last_sub_check = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(3));
         let now = service::snapshot();
         if now.status != Status::On || now.link.as_ref() != Some(&link) {
             return;
         }
-        if !BACKGROUND_STATS.load(Ordering::Relaxed) {
-            return;
-        }
-        // The app publishes now, or the screen is off: look again later.
-        if window_open() || !screen_on() {
+        let (watchdog_on, ram_limit_mb) = service::health_watchdog_config();
+        let show_stats = !window_open() && screen_on() && BACKGROUND_STATS.load(Ordering::Relaxed);
+
+        let mut api_result: Option<bool> = None;
+        if show_stats {
+            match exit::counters(&link) {
+                Ok(counts) => {
+                    traffic = Some(Traffic::read(traffic.as_ref(), Instant::now(), counts));
+                    api_result = Some(true);
+                }
+                Err(_) => {
+                    api_result = Some(false);
+                }
+            }
+            let interval = if exit.is_some() { exit::REFRESH_INTERVAL } else { Duration::from_secs(15) };
+            if traced.is_none_or(|t| t.elapsed() >= interval) {
+                traced = Some(Instant::now());
+                if let Ok(t) = exit::trace(&link) {
+                    exit = Some(exit_line(&t.loc));
+                }
+            }
+            let (title, chip) = exit.clone().unwrap_or_else(|| ("Подключено".into(), String::new()));
+            publish(Notice {
+                state: 2,
+                title,
+                text: server.clone(),
+                speeds: traffic.as_ref().map(Traffic::speeds).unwrap_or_default(),
+                chip,
+                since_ms: since_ms(),
+                key: key.clone(),
+            });
+        } else {
             traffic = None;
-            continue;
         }
-        if let Ok(counts) = exit::counters(&link) {
-            traffic = Some(Traffic::read(traffic.as_ref(), Instant::now(), counts));
-        }
-        let interval = if exit.is_some() { exit::REFRESH_INTERVAL } else { Duration::from_secs(15) };
-        if traced.is_none_or(|t| t.elapsed() >= interval) {
-            traced = Some(Instant::now());
-            if let Ok(t) = exit::trace(&link) {
-                exit = Some(exit_line(&t.loc));
+
+        // Local Xray API health watchdog (no external requests).
+        if watchdog_on && last_api_check.elapsed() >= Duration::from_secs(15) {
+            last_api_check = Instant::now();
+            let ok = api_result.unwrap_or_else(|| exit::counters(&link).is_ok());
+            if health.record(ok) {
+                service::watchdog_restart("xray API unresponsive");
+                return;
             }
         }
-        let (title, chip) = exit.clone().unwrap_or_else(|| ("Подключено".into(), String::new()));
-        publish(Notice {
-            state: 2,
-            title,
-            text: server.clone(),
-            speeds: traffic.as_ref().map(Traffic::speeds).unwrap_or_default(),
-            chip,
-            since_ms: since_ms(),
-            key: key.clone(),
-        });
+
+        // Optional RAM threshold watchdog for low-RAM devices.
+        if ram_limit_mb > 0 && last_ram_check.elapsed() >= Duration::from_secs(30) {
+            last_ram_check = Instant::now();
+            if let Some(rss) = service::xray_rss_mb()
+                && rss >= u64::from(ram_limit_mb)
+            {
+                service::watchdog_restart(&format!("xray RSS {rss} MB >= {ram_limit_mb} MB"));
+                return;
+            }
+        }
+
+        // Foreground VPN service stays alive 24/7: refresh due subscriptions
+        // directly every 5 minutes without depending solely on JobScheduler.
+        if !window_open() && last_sub_check.elapsed() >= Duration::from_secs(5 * 60) {
+            last_sub_check = Instant::now();
+            crate::app::subscriptions::maybe_refresh_in_background();
+        }
     }
 }
 
@@ -278,5 +362,17 @@ mod tests {
         assert_eq!(flag_emoji("XYZ"), "");
         assert_eq!(flag_emoji("1A"), "");
         assert_eq!(exit_line("FI").1, "🇫🇮");
+    }
+
+    #[test]
+    fn health_monitor_counts_consecutive_failures() {
+        let mut m = HealthMonitor::new(3);
+        assert!(!m.record(false));
+        assert!(!m.record(false));
+        assert!(!m.record(true)); // resets
+        assert!(!m.record(false));
+        assert!(!m.record(false));
+        assert!(m.record(false)); // 3rd consecutive failure trips
+        assert!(!m.record(false)); // fires once per streak
     }
 }

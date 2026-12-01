@@ -171,6 +171,112 @@ impl App {
         }
     }
 
+    /// Checks whether the subscription owning `key` declares `mxray-min/max-core-version`.
+    /// Returns `true` if a required core download has been started (and will connect once done).
+    pub(super) fn ensure_core_for_key(&mut self, key: &str, switch_only: bool) -> bool {
+        let Some((sub, _)) = crate::servers::find(&self.store, key) else { return false };
+        let Some(bounds) = self.settings.subscription_core_bounds.get(&sub.id).filter(|b| !b.is_empty()).cloned() else {
+            return false;
+        };
+        let min = bounds.min.as_deref();
+        let max = bounds.max.as_deref();
+        let active = core::active_version(&self.host.xray, &self.host.data, self.settings.core.as_deref());
+        if active.as_deref().is_none_or(|v| core::version_in_range(v, min, max)) {
+            return false;
+        }
+        let range_label = match (min, max) {
+            (Some(lo), Some(hi)) => format!("{lo}–{hi}"),
+            (Some(lo), None) => format!("от {lo}"),
+            (None, Some(hi)) => format!("до {hi}"),
+            (None, None) => return false,
+        };
+        if !self.settings.follow_core_requirements {
+            self.toast(format!("Подписка рекомендует Xray {range_label} (Настройки → Ядро Xray)"));
+            return false;
+        }
+        // 1. Bundled core fits?
+        if let Some(bundled) = core::bundled_version(&self.host.xray)
+            && core::version_in_range(&bundled, min, max)
+        {
+            self.settings.core = None;
+            self.save_settings();
+            tunnel::select_core(None);
+            self.render_cores();
+            self.render_settings();
+            self.toast(format!("Переключено на встроенное ядро {bundled} для этой подписки"));
+            return false;
+        }
+        // 2. An already-installed core fits?
+        if let Some(tag) = core::best_installed_in_range(&self.host.data, min, max) {
+            self.settings.core = Some(tag.clone());
+            self.save_settings();
+            tunnel::select_core(Some(core::executable(&self.host.data, &tag)));
+            self.render_cores();
+            self.render_settings();
+            self.toast(format!("Переключено на Xray {tag} для этой подписки"));
+            return false;
+        }
+        // 3. Download the newest matching release in the background, then connect.
+        if self.cores.busy.is_some() {
+            return false;
+        }
+        self.toast(format!("Подписка требует Xray {range_label} — ищу подходящую версию…"));
+        let (data, proxy, key_owned) = (
+            self.host.data.clone(),
+            self.conn.link.as_ref().map(service::Link::proxy_url),
+            key.to_string(),
+        );
+        std::thread::spawn(move || {
+            let releases = proxy
+                .as_deref()
+                .map(|p| core::releases(Some(p)))
+                .filter(Result::is_ok)
+                .unwrap_or_else(|| core::releases(None));
+            let picked = releases
+                .ok()
+                .and_then(|list| core::best_release_in_range(&list, bounds.min.as_deref(), bounds.max.as_deref()));
+            let Some(tag) = picked else {
+                later(move |app| {
+                    app.toast(format!("Не найдено ядро Xray {range_label}; подключаюсь текущим"));
+                    if switch_only {
+                        service::switch_if_connected(&key_owned);
+                    } else {
+                        service::connect(Some(key_owned));
+                    }
+                });
+                return;
+            };
+            let installed = match proxy.as_deref() {
+                Some(p) => core::install(&data, &tag, Some(p), |_, _| {}).or_else(|_| core::install(&data, &tag, None, |_, _| {})),
+                None => core::install(&data, &tag, None, |_, _| {}),
+            };
+            later(move |app| match installed {
+                Ok(_) => {
+                    app.settings.core = Some(tag.clone());
+                    app.save_settings();
+                    tunnel::select_core(Some(core::executable(&app.host.data, &tag)));
+                    app.render_cores();
+                    app.render_settings();
+                    app.toast(format!("Установлено ядро Xray {tag}"));
+                    if switch_only {
+                        service::switch_if_connected(&key_owned);
+                    } else {
+                        service::connect(Some(key_owned));
+                    }
+                }
+                Err(e) => {
+                    app.toast(format!("Не удалось скачать Xray {tag}: {e:#}"));
+                    if switch_only {
+                        service::switch_if_connected(&key_owned);
+                    } else {
+                        service::connect(Some(key_owned));
+                    }
+                }
+            });
+        });
+        true
+    }
+
     pub(super) fn remove_core(&mut self, tag: &str) {
         if self.selected_core() == Some(tag) {
             return self.toast("Сначала выберите другое ядро".into());
