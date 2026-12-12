@@ -2,8 +2,36 @@
 // native parts in place before Gradle runs: libduoray_mobile.so (cargo-ndk)
 // and libxray.so plus the geo databases (scripts/fetch-xray.sh).
 
+import com.android.ide.common.vectordrawable.Svg2Vector
+
 plugins {
     id("com.android.application")
+}
+
+// Widget hosts render Android resources, so convert the same Twemoji
+// SVGs used by Slint once at build time instead of sending bitmaps over IPC.
+abstract class GenerateWidgetFlags : DefaultTask() {
+    @get:InputDirectory abstract val flags: DirectoryProperty
+    @get:OutputDirectory abstract val res: DirectoryProperty
+
+    @TaskAction fun generate() {
+        val output = res.get().dir("drawable").asFile
+        output.deleteRecursively()
+        output.mkdirs()
+        flags.get().asFile.listFiles()!!.filter { it.extension == "svg" }.forEach { svg ->
+            output.resolve("widget_flag_${svg.nameWithoutExtension}.xml").outputStream().use {
+                val errors = Svg2Vector.parseSvgToXml(svg.toPath(), it)
+                check(errors.isNullOrBlank()) { "$svg: $errors" }
+            }
+        }
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val task = tasks.register<GenerateWidgetFlags>("generate${variant.name.replaceFirstChar { it.uppercase() }}WidgetFlags") {
+        flags.set(layout.projectDirectory.dir("../../assets/flags"))
+    }
+    variant.sources.res?.addGeneratedSourceDirectory(task, GenerateWidgetFlags::res)
 }
 
 android {
@@ -18,8 +46,12 @@ android {
         // connections to the LAN («Локальная сеть» напрямую) and the hotspot
         // proxy would need a runtime permission. MaterialXray stays on 36 too.
         targetSdk = 36
-        versionCode = (findProperty("versionCode") as String?)?.toInt() ?: 1
-        versionName = (findProperty("versionName") as String?) ?: "0.1.0"
+        // Local builds and release scripts use the same Cargo package version.
+        val mobileVersion = findProperty("versionName") as String? ?: file("../../Cargo.toml")
+            .readLines().first { it.startsWith("version =") }.substringAfter('=').trim().trim('"')
+        val (major, minor, patch) = mobileVersion.substringBefore('-').split('.').map { it.toInt() }
+        versionCode = (findProperty("versionCode") as String?)?.toInt() ?: (major * 10000 + minor * 100 + patch)
+        versionName = mobileVersion
         // With -PabiSplit=true the split below picks the ABIs instead.
         if (findProperty("abiSplit") != "true") {
             ndk {

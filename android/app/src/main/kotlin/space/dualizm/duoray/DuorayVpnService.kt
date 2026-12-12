@@ -121,19 +121,15 @@ class DuorayVpnService : VpnService() {
     }.getOrNull()
 
     /**
-     * The local network stays off the VPN with «Локальная сеть» напрямую or
-     * «Доступ через хотспот» on: the router, printers and the devices using
-     * the phone as a proxy are reached directly, and answers to them do not
-     * vanish into the tunnel (Android routes them by the VPN's uid rules).
+     * The local network stays off the VPN when routing sends it directly or
+     * «Доступ через хотспот» is on. In advanced mode Rust decides from the
+     * active profile's private-IP rules, so the OS routes and xray agree.
      */
     private fun excludeLan(): Boolean {
         val share = runCatching {
             JSONObject(File(filesDir, "mobile.json").readText()).optJSONObject("share")?.optBoolean("enabled") == true
         }.getOrDefault(false) && tunnelMode(this) != "vpn"
-        val lan = runCatching {
-            JSONObject(File(filesDir, "store.json").readText())
-                .optJSONObject("settings")?.optJSONObject("routing")?.optJSONObject("simple")?.optBoolean("lan_direct") == true
-        }.getOrDefault(false)
+        val lan = !runCatching { Native.privateInTun() }.getOrDefault(false)
         return share || lan
     }
 

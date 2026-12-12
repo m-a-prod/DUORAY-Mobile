@@ -109,10 +109,10 @@ object Widgets {
 
     /** Sizes (dp) with a layout of their own. */
     private fun sizes(kind: Kind): List<SizeF> = when (kind) {
-        Kind.BUTTON -> listOf(SizeF(40f, 40f))
-        Kind.STATUS -> listOf(SizeF(110f, 40f), SizeF(180f, 40f), SizeF(240f, 40f))
+        Kind.BUTTON -> listOf(SizeF(40f, 40f), SizeF(40f, 70f))
+        Kind.STATUS -> listOf(SizeF(110f, 40f), SizeF(180f, 40f), SizeF(240f, 40f), SizeF(240f, 64f))
         // Heights where a line stops fitting (see detail()).
-        Kind.DETAIL -> listOf(110f, 132f, 162f, 190f).flatMap { h -> listOf(SizeF(180f, h), SizeF(300f, h)) }
+        Kind.DETAIL -> listOf(110f, 132f, 162f, 190f).flatMap { h -> listOf(SizeF(180f, h), SizeF(220f, h), SizeF(300f, h)) }
         // The rows scroll: only whether the hint under the heading fits.
         Kind.FAVORITES -> listOf(SizeF(110f, 60f), SizeF(110f, 100f))
     }
@@ -167,7 +167,7 @@ object Widgets {
     private fun country(status: ConnectionStatus): String =
         if (status.chip.isNotEmpty() && status.title.startsWith(status.chip)) status.title.removePrefix(status.chip).trim() else status.title
 
-    /** A flag emoji (or nothing) for the disc: the exit when connected, else the server's. */
+    /** Prefer the actual exit. The notification chip and older files use emoji. */
     private fun flag(data: Data): String {
         val chip = data.status.chip
         if (data.state == 2 && chip.codePointCount(0, chip.length) == 2) return chip
@@ -197,41 +197,47 @@ object Widgets {
     // ── layouts ────────────────────────────────────────────────────
 
     private fun build(context: Context, kind: Kind, data: Data, w: Float, h: Float): RemoteViews = when (kind) {
-        Kind.BUTTON -> button(context, data)
-        Kind.STATUS -> status(context, data, w)
+        Kind.BUTTON -> button(context, data, h)
+        Kind.STATUS -> status(context, data, w, h)
         Kind.DETAIL -> detail(context, data, w, h)
         Kind.FAVORITES -> favorites(context, data, h)
     }
 
-    private fun button(context: Context, data: Data): RemoteViews {
+    private fun button(context: Context, data: Data, h: Float): RemoteViews {
         val v = RemoteViews(context.packageName, R.layout.widget_button)
         val c = data.colors
         tint(v, R.id.bg, c.card)
         power(context, v, data, R.id.power, R.id.power_bg, R.id.power_icon)
-        // One cell: a word that fits.
-        val label = when (data.state) {
-            2 -> R.string.widget_short_on
-            1 -> R.string.widget_short_busy
-            3 -> R.string.widget_failed
-            else -> R.string.widget_short_off
-        }
+        val label = shortState(data)
+        v.setViewVisibility(R.id.label, if (h >= 70f) View.VISIBLE else View.GONE)
         v.setTextViewText(R.id.label, context.getString(label))
         v.setTextColor(R.id.label, c.fg)
         return v
     }
 
-    private fun status(context: Context, data: Data, w: Float): RemoteViews {
+    private fun shortState(data: Data) = when (data.state) {
+        2 -> R.string.widget_short_on
+        1 -> R.string.widget_short_busy
+        3 -> R.string.widget_failed
+        else -> R.string.widget_short_off
+    }
+
+    private fun status(context: Context, data: Data, w: Float, h: Float): RemoteViews {
         val v = RemoteViews(context.packageName, R.layout.widget_status)
         val c = data.colors
         tint(v, R.id.bg, c.card)
-        disc(v, data, R.id.flag_bg, R.id.flag, R.id.logo)
+        setFlag(context, v, R.id.flag, flag(data), c.accent)
         // Narrow: the text gets the room, not the flag.
-        v.setViewVisibility(R.id.flag_box, if (w >= 180f) View.VISIBLE else View.GONE)
-        v.setTextViewText(R.id.title, title(context, data))
-        v.setTextColor(R.id.title, c.fg)
-        v.setTextViewText(R.id.subtitle, subtitle(data))
+        v.setViewVisibility(R.id.flag, if (w >= 180f) View.VISIBLE else View.GONE)
+        val compact = w < 240f
+        val heading = title(context, data)
+        v.setTextViewText(R.id.title, if (compact) context.getString(shortState(data)) else heading)
+        v.setTextColor(R.id.title, if (compact && data.state == 2) c.accent else c.fg)
+        val sub = subtitle(data)
+        v.setTextViewText(R.id.subtitle, if (compact) sub.substringBefore(" · ").substringBefore(" (") else sub)
+        v.setContentDescription(R.id.open, listOf(heading, sub).filter { it.isNotBlank() }.joinToString(", "))
         v.setTextColor(R.id.subtitle, if (data.state == 3) c.danger else c.muted)
-        val speeds = data.status.speeds.takeIf { data.state == 2 && w >= 240f && it.isNotEmpty() }
+        val speeds = data.status.speeds.takeIf { data.state == 2 && !compact && h >= 64f && it.isNotEmpty() }
         v.setViewVisibility(R.id.speeds, if (speeds != null) View.VISIBLE else View.GONE)
         v.setTextViewText(R.id.speeds, speeds.orEmpty())
         v.setTextColor(R.id.speeds, c.muted)
@@ -250,24 +256,23 @@ object Widgets {
         val header = h <= 0f || h >= 162f
         val tiny = h in 1f..131f
         v.setViewVisibility(R.id.header, if (header) View.VISIBLE else View.GONE)
-        v.setViewVisibility(R.id.flag_box, if (tiny) View.GONE else View.VISIBLE)
-        if (tiny) {
+        v.setViewVisibility(R.id.flag, if (tiny) View.GONE else View.VISIBLE)
+        if (tiny || w < 220f) {
             val pad = (10 * context.resources.displayMetrics.density).toInt()
             v.setViewPadding(R.id.content, pad, pad, pad, pad)
         }
         tint(v, R.id.bg, c.card)
         v.setInt(R.id.brand_logo, "setColorFilter", c.fg)
         v.setTextColor(R.id.brand, c.fg)
-        // The state chip: accent while connected, the danger color on errors.
-        val (chipBg, chipFg) = when (data.state) {
-            2 -> c.accent to c.onAccent
-            3 -> c.danger to c.onDanger
-            else -> c.tonal to c.onTonal
+        val stateColor = when (data.state) {
+            2 -> c.accent
+            3 -> c.danger
+            else -> c.muted
         }
-        tint(v, R.id.chip_bg, chipBg)
+        tint(v, R.id.state_dot, stateColor)
         v.setTextViewText(R.id.chip, stateLabel(context, data))
-        v.setTextColor(R.id.chip, chipFg)
-        disc(v, data, R.id.flag_bg, R.id.flag, R.id.logo)
+        v.setTextColor(R.id.chip, stateColor)
+        setFlag(context, v, R.id.flag, flag(data), c.accent)
         // The chip says the state: the title is the country, or the server.
         val server = data.status.text.substringBefore(" · ").ifEmpty { data.last?.name.orEmpty() }
         val (title, sub) = when (data.state) {
@@ -299,15 +304,16 @@ object Widgets {
         val active = data.state == 1 || data.state == 2
         val (bg, fg) = if (active) c.tonal to c.onTonal else c.accent to c.onAccent
         tint(v, R.id.power_bg, bg)
+        v.setViewVisibility(R.id.power_icon, if (w >= 220f) View.VISIBLE else View.GONE)
         v.setInt(R.id.power_icon, "setColorFilter", fg)
         val label = context.getString(if (active) R.string.widget_disconnect else R.string.widget_connect)
         v.setTextViewText(R.id.power_text, label)
         v.setTextColor(R.id.power_text, fg)
         v.setContentDescription(R.id.power, label)
         v.setOnClickPendingIntent(R.id.power, action(context, WidgetActions.TOGGLE))
-        tint(v, R.id.servers_bg, c.tonal)
-        v.setInt(R.id.servers_icon, "setColorFilter", c.onTonal)
-        v.setTextColor(R.id.servers_text, c.onTonal)
+        tint(v, R.id.servers_bg, blend(c.fg, c.card, 0.08f))
+        v.setInt(R.id.servers_icon, "setColorFilter", c.fg)
+        v.setTextColor(R.id.servers_text, c.fg)
         // Narrow: the list icon alone.
         v.setViewVisibility(R.id.servers_text, if (w >= 300f) View.VISIBLE else View.GONE)
         v.setContentDescription(R.id.servers, context.getString(R.string.widget_servers))
@@ -321,7 +327,7 @@ object Widgets {
         tint(v, R.id.bg, c.card)
         v.setTextColor(R.id.heading, c.fg)
         // Under the heading: where the connection is now.
-        val now = if (data.state == 2) "${stateLabel(context, data)} · ${country(data.status)}" else stateLabel(context, data)
+        val now = if (data.state == 2) country(data.status) else stateLabel(context, data)
         v.setTextViewText(R.id.subtitle, now)
         v.setTextColor(R.id.subtitle, if (data.state == 3) c.danger else c.muted)
         v.setOnClickPendingIntent(R.id.open, openApp(context))
@@ -346,12 +352,12 @@ object Widgets {
         return data.favorites.map { fav ->
             val v = RemoteViews(context.packageName, R.layout.widget_favorite_row)
             val current = active && fav.key == data.status.key
-            tint(v, R.id.row_bg, if (current) c.accent else c.tonal)
-            v.setTextViewText(R.id.row_flag, fav.flag)
+            tint(v, R.id.row_bg, if (current) c.tonal else blend(c.fg, c.card, 0.055f))
+            setFlag(context, v, R.id.row_flag, fav.flag, if (current) c.onTonal else c.muted)
             v.setTextViewText(R.id.row_name, fav.name)
-            v.setTextColor(R.id.row_name, if (current) c.onAccent else c.onTonal)
+            v.setTextColor(R.id.row_name, if (current) c.onTonal else c.fg)
             v.setViewVisibility(R.id.row_check, if (current && data.state == 2) View.VISIBLE else View.GONE)
-            v.setInt(R.id.row_check, "setColorFilter", c.onAccent)
+            v.setInt(R.id.row_check, "setColorFilter", c.onTonal)
             v.setContentDescription(R.id.row, context.getString(R.string.widget_connect_to, fav.name))
             v.setOnClickFillInIntent(R.id.row, Intent().putExtra(WidgetActions.EXTRA_KEY, fav.key))
             v
@@ -382,15 +388,22 @@ object Widgets {
         v.setOnClickPendingIntent(button, action(context, WidgetActions.TOGGLE))
     }
 
-    /** The disc: the flag when there is one, else the DUORAY mark. */
-    private fun disc(v: RemoteViews, data: Data, bg: Int, flag: Int, logo: Int) {
-        val c = data.colors
-        val emoji = flag(data)
-        v.setInt(bg, "setColorFilter", if (data.state == 2) c.accent else c.tonal)
-        v.setTextViewText(flag, emoji)
-        v.setViewVisibility(flag, if (emoji.isNotEmpty()) View.VISIBLE else View.GONE)
-        v.setViewVisibility(logo, if (emoji.isEmpty()) View.VISIBLE else View.GONE)
-        v.setInt(logo, "setColorFilter", if (data.state == 2) c.onAccent else c.onTonal)
+    // Vector resource IDs keep the widget small even with multiple size variants.
+    private val flags = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    private fun setFlag(context: Context, views: RemoteViews, id: Int, value: String, fallback: Int) {
+        val code = when {
+            value.length == 2 && value.all { it in 'a'..'z' || it in 'A'..'Z' } -> value.lowercase()
+            value.length == 4 && value.codePointAt(0) in 0x1F1E6..0x1F1FF && value.codePointAt(2) in 0x1F1E6..0x1F1FF ->
+                listOf(0, 2).joinToString("") { ('a' + (value.codePointAt(it) - 0x1F1E6)).toString() }
+            else -> ""
+        }
+        val res = if (code.isEmpty()) 0 else flags.getOrPut(code) {
+            context.resources.getIdentifier("widget_flag_$code", "drawable", context.packageName)
+        }
+        views.setImageViewResource(id, if (res == 0) R.drawable.ic_stat_duoray else res)
+        // Reset the previous tint when a launcher recycles a logo for a flag.
+        views.setInt(id, "setColorFilter", if (res == 0) fallback else Color.TRANSPARENT)
     }
 
     private fun tint(v: RemoteViews, id: Int, color: Int) {

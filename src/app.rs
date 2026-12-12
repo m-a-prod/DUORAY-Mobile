@@ -28,6 +28,7 @@ pub(crate) mod subscriptions;
 #[cfg(target_os = "android")]
 pub use subscriptions::background_refresh;
 mod cores;
+mod routing;
 mod support;
 
 type PingResult = Result<Duration, String>;
@@ -46,6 +47,7 @@ struct App {
     measuring: HashSet<String>,
     pinging: bool,
     live_busy: bool,
+    probes_after: Instant,
     /// Live pings missed in a row by the connected server.
     live_failures: u32,
     /// Servers "Держать подключение" already moved away from.
@@ -89,6 +91,8 @@ struct App {
     toast_timer: slint::Timer,
     poll_timer: slint::Timer,
     update_timer: slint::Timer,
+    routing_apply_timer: slint::Timer,
+    routing_rebuild_pending: bool,
 }
 
 thread_local! {
@@ -198,6 +202,17 @@ fn later(f: impl FnOnce(&mut App) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || with_app(f));
 }
 
+pub(crate) fn geo_updated() {
+    later(|app| {
+        if let Some(ui) = app.ui() {
+            let state = ui.global::<AppState>();
+            if !state.get_routing_geo_busy() {
+                state.set_routing_geo_status(crate::geo::status(&app.host, None).into());
+            }
+        }
+    });
+}
+
 /// A word from outside the window (a widget's tap that led nowhere), for
 /// the window if it is open.
 pub fn say(message: String) {
@@ -270,6 +285,7 @@ pub fn run(setup: impl FnOnce(&AppWindow)) -> Result<(), slint::PlatformError> {
         measuring: HashSet::new(),
         pinging: false,
         live_busy: false,
+        probes_after: Instant::now(),
         live_failures: 0,
         failover_tried: HashSet::new(),
         failover_busy: false,
@@ -297,6 +313,8 @@ pub fn run(setup: impl FnOnce(&AppWindow)) -> Result<(), slint::PlatformError> {
         toast_timer: slint::Timer::default(),
         poll_timer: slint::Timer::default(),
         update_timer: slint::Timer::default(),
+        routing_apply_timer: slint::Timer::default(),
+        routing_rebuild_pending: false,
     };
     crate::widgets::write(&host.data, &app.store);
     APP.with(|a| *a.borrow_mut() = Some(Rc::new(RefCell::new(app))));
@@ -351,6 +369,7 @@ pub fn run(setup: impl FnOnce(&AppWindow)) -> Result<(), slint::PlatformError> {
 
 fn wire(ui: &AppWindow) {
     let a = ui.global::<Actions>();
+    routing::wire(&a);
     a.on_select_sub(|i| with_app(|app| app.select_sub(i)));
     a.on_select_server(|row| with_app(|app| app.select_server(row as usize)));
     a.on_remove_server(|row| with_app(|app| app.remove_server(row as usize)));
@@ -422,6 +441,13 @@ fn wire(ui: &AppWindow) {
                     None => list.push(package),
                 }
             })
+        })
+    });
+    a.on_show_hidden_apps(|show| {
+        with_app(|app| {
+            app.settings.show_hidden_apps = show;
+            app.save_settings();
+            app.render_apps();
         })
     });
     a.on_filter_apps(|text| {
@@ -647,7 +673,7 @@ fn wire(ui: &AppWindow) {
         app.settings.bypass_captive_portal = on;
         app.save_settings();
         app.render_networks();
-        service::rebuild_tun();
+        service::rebuild_tun("captive portal");
     }));
     a.on_set_health_watchdog(|on| with_app(|app| {
         app.settings.health_watchdog = on;
@@ -667,7 +693,7 @@ fn wire(ui: &AppWindow) {
         app.save_settings();
         app.render_settings();
         if crate::ipv6::set_mode(mode) {
-            service::rebuild_tun();
+            service::rebuild_tun("IPv6 setting");
         }
     }));
     a.on_set_follow_core_requirements(|on| with_app(|app| {
@@ -743,7 +769,7 @@ fn wire(ui: &AppWindow) {
             service::reconnect();
             if which == 2 {
                 // The LAN leaves or joins the VPN's routes.
-                service::rebuild_tun();
+                service::rebuild_tun("LAN routes");
             }
         })
     });
@@ -899,6 +925,7 @@ impl App {
         self.render_servers();
         self.render_connection();
         self.render_networks();
+        self.render_routing();
         self.render_status();
     }
 
@@ -943,6 +970,14 @@ impl App {
         st.set_sub_error(sub.last_error.as_deref().map(servers::humanize).unwrap_or_default().into());
         st.set_busy(self.refreshing.contains(&sub.id));
         st.set_sub_hours(self.settings.subscription_hours.get(&sub.id).map_or(-1, |h| *h as i32));
+        let now = store::now();
+        let next = servers::next_refresh_at(std::slice::from_ref(sub), &self.refresh_tried, &self.settings.subscription_hours, now);
+        let schedule = match next {
+            Some(t) if t <= now => "Обновление при первой возможности".to_string(),
+            Some(t) => format!("По плану · {}", servers::local_time(t)),
+            None => String::new(),
+        };
+        st.set_sub_next(schedule.into());
         st.set_sub_panel_hours((servers::update_interval_secs(sub, None) / 3600) as i32);
         st.set_sub_id_mode(match sub.identity.mode {
             SubIdentityMode::Settings => 0,
@@ -1207,12 +1242,12 @@ impl App {
 
     fn render_apps(&self) {
         let Some(ui) = self.ui() else { return };
-        let filter = self.apps_filter.to_lowercase();
+        let filter = self.apps_filter.trim().to_lowercase();
         let chosen = self.settings.apps.list();
         let mut apps: Vec<&AppInfo> = self
             .apps
             .iter()
-            .filter(|a| filter.is_empty() || a.label.to_lowercase().contains(&filter) || a.package.contains(&filter))
+            .filter(|a| a.matches(&filter, self.settings.show_hidden_apps, chosen.contains(&a.package)))
             .collect();
         apps.sort_by_key(|a| (!chosen.contains(&a.package), a.label.to_lowercase()));
         let rows: Vec<AppRow> = apps
@@ -1230,6 +1265,7 @@ impl App {
             .collect();
         let st = ui.global::<AppState>();
         st.set_apps(ModelRc::new(VecModel::from(rows)));
+        st.set_show_hidden_apps(self.settings.show_hidden_apps);
         st.set_app_mode(self.settings.apps.mode.code());
         st.set_app_count(chosen.len() as i32);
     }
@@ -1237,6 +1273,7 @@ impl App {
     // ── Connection ─────────────────────────────────────────────
 
     fn on_connection(&mut self, snapshot: Snapshot) {
+        let moved = snapshot.network_epoch != self.conn.network_epoch;
         let new_link = snapshot.link != self.conn.link;
         let server_changed = snapshot.server != self.conn.server;
         let came_up = self.conn.link.is_none() && snapshot.link.is_some();
@@ -1245,7 +1282,22 @@ impl App {
         }
         self.conn = snapshot;
         self.pings_follow_network();
-        if new_link || server_changed {
+        if moved && self.conn.link.is_some() {
+            // Xray replaces its sockets one second after a physical handover.
+            // A check on the dying socket would count against the new network.
+            self.probes_after = Instant::now() + Duration::from_secs(2);
+        }
+        if moved {
+            self.failover_tried.clear();
+            self.failover_quiet_until = None;
+        }
+        if moved || new_link || server_changed {
+            self.live_failures = 0;
+            if self.settings.live_ping && self.conn.link.is_some()
+                && let Some(key) = &self.conn.server
+            {
+                self.pings.remove(key);
+            }
             self.traffic = None;
             self.exit = None;
             self.traced = None;
@@ -1273,6 +1325,9 @@ impl App {
     /// The exit country through the tunnel; a balancer that has not picked a
     /// node yet fails it, so it is asked again every few seconds until known.
     fn trace_exit(&mut self) {
+        if Instant::now() < self.probes_after || self.conn.net.kind == NetKind::Offline {
+            return;
+        }
         let Some(link) = self.conn.link.clone() else { return };
         let interval = if self.exit.is_some() { exit::REFRESH_INTERVAL } else { Duration::from_secs(8) };
         if self.traced.is_some_and(|t| t.elapsed() < interval) {
@@ -1348,24 +1403,38 @@ impl App {
     /// MobileSettings::failover_secs.
     fn live_ping(&mut self) {
         let (Some(link), Some(key)) = (self.conn.link.clone(), self.conn.server.clone()) else { return };
-        if self.live_busy {
+        if self.live_busy || Instant::now() < self.probes_after || self.conn.net.kind == NetKind::Offline {
             return;
         }
+        let epoch = self.conn.network_epoch;
         self.live_busy = true;
         let ping = self.store.settings.ping.clone();
         std::thread::spawn(move || {
             let head = ping.mode == PingMode::HttpHead;
-            let result = ping::via_socks_mode(link.socks, &link.user, &link.pass, &ping.url, head, Duration::from_secs(5), ping.proxy_mode)
+            let result = ping::via_socks_mode(link.socks, &link.user, &link.pass, &ping.url, head, ping::probe_timeout(&ping), ping.proxy_mode)
                 .map_err(|e| format!("{e:#}"));
             later(move |app| {
                 app.live_busy = false;
-                if app.conn.link.as_ref() != Some(&link) {
+                if app.conn.network_epoch != epoch || app.conn.link.as_ref() != Some(&link) {
                     return;
+                }
+                if let Err(error) = &result
+                    && app.live_failures == 0
+                {
+                    crate::diag::log(format!("live ping: {error}"));
+                    log::info!("live ping: {}", crate::diag::sanitize(error));
                 }
                 let answered = result.is_ok();
                 app.pings.insert(key.clone(), result);
                 app.save_pings();
                 if answered {
+                    let current = service::snapshot();
+                    if current.network_epoch == epoch && current.link.as_ref() == Some(&link)
+                        && current.server.as_ref() == Some(&key) && current.status == service::Status::On
+                        && app.settings.network_history.remember(current.net.kind, &key)
+                    {
+                        app.save_settings();
+                    }
                     app.live_failures = 0;
                     app.live_answers += 1;
                     app.failover_tried.clear();
@@ -1463,9 +1532,11 @@ impl App {
         let usable = |k: &String| {
             k != key && !self.failover_tried.contains(k) && !self.settings.no_failover.contains(k) && !matches!(self.pings.get(k), Some(Err(_)))
         };
+        // Prefer a proven tunnel only within the eligible reserve or subscription.
+        let proven = self.settings.network_history.get(self.conn.net.kind);
         let by_ping = |list: Vec<(usize, String, bool)>| {
             let mut list: Vec<_> = list.into_iter().filter(|(_, k, _)| usable(k)).collect();
-            list.sort_by_key(|(i, k, last)| (*last, ping::sort_key(self.pings.get(k)), *i));
+            list.sort_by_key(|(i, k, last)| (Some(k.as_str()) != proven, *last, ping::sort_key(self.pings.get(k)), *i));
             list.into_iter().map(|(_, k, _)| k).collect::<Vec<_>>()
         };
         // On Wi-Fi the servers made for mobile whitelists are the last resort.
@@ -1518,6 +1589,8 @@ impl App {
         crate::diag::log(format!("keep connected: checking {} servers", jobs.len()));
         self.failover_busy = true;
         let answers = self.live_answers;
+        let epoch = self.conn.network_epoch;
+        let link = self.conn.link.clone();
         let (host, ping, key) = (self.host.clone(), self.store.settings.ping.clone(), key.to_string());
         std::thread::spawn(move || {
             let mut found = None;
@@ -1533,6 +1606,9 @@ impl App {
             }
             later(move |app| {
                 app.failover_busy = false;
+                if app.conn.network_epoch != epoch || app.conn.link != link || !app.settings.keep_connected {
+                    return;
+                }
                 // With nobody answering it is the internet that failed, not
                 // the servers: their rows keep the pings they had.
                 if let Some((k, d)) = &found {
@@ -1680,6 +1756,12 @@ impl App {
         if self.store.settings.last_server.as_deref() == Some(old_key.as_str()) {
             self.store.settings.last_server = Some(new_key.clone());
         }
+        let history = &mut self.settings.network_history;
+        for key in history.wifi.iter_mut().chain(&mut history.mobile) {
+            if *key == old_key {
+                key.clone_from(&new_key);
+            }
+        }
         // Pinned, in the reserve and excluded under its new key.
         for k in self.store.settings.favorites.iter_mut().chain(self.settings.reserve.iter_mut()).chain(self.settings.no_failover.iter_mut()) {
             if *k == old_key {
@@ -1811,6 +1893,11 @@ impl App {
                         Err(e)
                     }
                 };
+                if result.is_err() {
+                    app.refresh_tried.insert(id.clone(), store::now());
+                } else {
+                    app.refresh_tried.remove(&id);
+                }
                 app.store.apply(&id, result);
                 app.save_store();
                 app.follow_moved();
@@ -1919,6 +2006,7 @@ impl App {
             self.settings.wifi_ping_threads
         };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let epoch = self.conn.network_epoch;
         self.ping_cancel = Some(cancel.clone());
         ping::run_all(
             jobs,
@@ -1933,9 +2021,13 @@ impl App {
                     }
                 })
             },
-            |key, result| {
+            move |key, result| {
                 later(move |app| {
                     app.measuring.remove(&key);
+                    if app.conn.network_epoch != epoch {
+                        app.render_servers_soon();
+                        return;
+                    }
                     app.pings.insert(key, result);
                     app.render_servers_soon();
                 })
@@ -2045,10 +2137,16 @@ impl App {
             .chain(&settings.reserve)
             .chain(&settings.no_failover)
             .chain(settings.policy.servers())
+            .chain(&settings.network_history.wifi)
+            .chain(&settings.network_history.mobile)
             .chain(self.pings.keys())
             .chain(&self.conn.server);
         let moved = servers::moved_keys(&self.store, keys);
+        let changed = self.settings.network_history.reconcile(&moved, |k| servers::find(&self.store, k).is_some());
         if moved.is_empty() {
+            if changed {
+                self.save_settings();
+            }
             return;
         }
         log::info!("servers moved: {}", moved.len());
@@ -2086,6 +2184,9 @@ impl App {
     }
 
     fn forget_dead_rules(&mut self) {
+        if self.settings.network_history.reconcile(&Default::default(), |k| servers::find(&self.store, k).is_some()) {
+            self.save_settings();
+        }
         let store = &self.store;
         let mut policy = self.settings.policy.clone();
         policy.forget_missing(|k| servers::find(store, k).is_some());
@@ -2118,11 +2219,14 @@ impl App {
 
     fn load_apps(&mut self) {
         let Some(ui) = self.ui() else { return };
-        if !self.apps.is_empty() {
-            return self.render_apps();
-        }
-        ui.global::<AppState>().set_apps_loading(true);
+        self.apps_filter.clear();
         let Some(platform) = service::platform() else { return };
+        let state = ui.global::<AppState>();
+        state.set_show_hidden_apps(self.settings.show_hidden_apps);
+        if state.get_apps_loading() {
+            return;
+        }
+        state.set_apps_loading(true);
         std::thread::spawn(move || {
             let apps = platform.list_apps();
             later(move |app| {
@@ -2164,7 +2268,7 @@ impl App {
         self.save_settings();
         self.render_settings();
         if was != self.settings.share.enabled {
-            service::rebuild_tun();
+            service::rebuild_tun("hotspot");
         }
         if self.settings.share.enabled
             && let Some(p) = service::platform()

@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use duoray_core::server::Source;
@@ -82,7 +81,7 @@ pub(crate) struct Update {
 
 static UPDATES: Mutex<Vec<Update>> = Mutex::new(Vec::new());
 static BG_TRIED: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
-static BG_RUNNING: AtomicBool = AtomicBool::new(false);
+static BG_RUNNING: Mutex<()> = Mutex::new(());
 
 pub(crate) fn pending() -> MutexGuard<'static, Vec<Update>> {
     UPDATES.lock().unwrap_or_else(|e| e.into_inner())
@@ -136,20 +135,26 @@ pub fn reschedule_from_disk() {
     }
 }
 
+/// A widget or Quick Settings can bring up the VPN without opening the UI.
+/// Give overdue subscriptions one chance through the new route, even if
+/// their most recent direct request just timed out.
+pub fn retry_after_connect() {
+    if !crate::status::window_open() {
+        BG_TRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        maybe_refresh_in_background();
+    }
+}
+
 /// Runs a non-blocking background refresh check if one is not already running.
 /// Called from the live foreground VPN poller and when the network comes back online.
 pub fn maybe_refresh_in_background() {
     if crate::status::window_open() {
         return;
     }
-    if BG_RUNNING.swap(true, Ordering::AcqRel) {
-        return;
-    }
     std::thread::Builder::new()
         .name("sub-bg-refresh".into())
         .spawn(|| {
             let _ = background_refresh(|| !crate::status::window_open());
-            BG_RUNNING.store(false, Ordering::Release);
         })
         .ok();
 }
@@ -158,7 +163,14 @@ pub fn maybe_refresh_in_background() {
 /// Returns `Ok(true)` if all due subscriptions succeeded (or none were due),
 /// and `Ok(false)` if any fetch failed so Android schedules a retry with backoff.
 pub fn background_refresh(active: impl Fn() -> bool) -> anyhow::Result<bool> {
-    let Some(host) = service::host() else { return Ok(true) };
+    // The VPN poller, network callback and Android jobs can fire together.
+    // Keep the Android job alive for a retry if another worker is busy.
+    let _guard = match BG_RUNNING.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    let Some(host) = service::host() else { return Ok(false) };
     if crate::status::window_open() || !host.store().exists() {
         return Ok(true);
     }
@@ -191,7 +203,7 @@ pub fn background_refresh(active: impl Fn() -> bool) -> anyhow::Result<bool> {
         ) {
             Ok(o) => o,
             Err(e) => {
-                log::warn!("background refresh {id} failed: {e}");
+                log::warn!("background refresh failed: {}", crate::diag::sanitize(&e));
                 BG_TRIED.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), store::now());
                 had_failure = true;
                 continue;
@@ -237,10 +249,12 @@ pub fn background_refresh(active: impl Fn() -> bool) -> anyhow::Result<bool> {
             keys.push(k.clone());
         }
         keys.extend(cur_settings.policy.ssids.iter().map(|r| r.server.clone()));
+        keys.extend(cur_settings.network_history.wifi.iter().cloned());
+        keys.extend(cur_settings.network_history.mobile.iter().cloned());
         keys.extend(cur_settings.reserve.iter().cloned());
         keys.extend(cur_settings.no_failover.iter().cloned());
         let moved = servers::moved_keys(&current, &keys);
-        let mut settings_changed = false;
+        let mut settings_changed = cur_settings.network_history.reconcile(&moved, |k| servers::find(&current, k).is_some());
         if let Some(bounds) = &outcome.core_bounds {
             if cur_settings.subscription_core_bounds.get(&id) != Some(bounds) {
                 cur_settings.subscription_core_bounds.insert(id.clone(), bounds.clone());

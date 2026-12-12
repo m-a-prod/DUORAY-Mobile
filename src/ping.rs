@@ -62,8 +62,12 @@ pub fn run_all(
     });
 }
 
+pub fn probe_timeout(settings: &PingSettings) -> Duration {
+    Duration::from_millis(settings.timeout_ms.clamp(500, 30_000))
+}
+
 fn ping(server: &Server, s: &PingSettings, host: &Host, worker: usize) -> Result<Duration> {
-    let timeout = Duration::from_millis(s.timeout_ms.clamp(500, 30_000));
+    let timeout = probe_timeout(s);
     match s.mode {
         PingMode::Tcp => tcp(&server.address, server.port, timeout),
         PingMode::Icmp => icmp(&server.address, timeout),
@@ -161,7 +165,8 @@ fn wait_listening(addr: SocketAddr, child: &mut tunnel::Plain, timeout: Duration
 /// Double: two fresh connections. KeepAlive: the second request reuses the
 /// first one's connection. Both keep the best time.
 pub fn via_socks_mode(socks: SocketAddr, user: &str, pass: &str, url: &str, head: bool, timeout: Duration, mode: ProxyPingMode) -> Result<Duration> {
-    let proxy = ureq::Proxy::new(&format!("socks5://{user}:{pass}@{socks}"))?;
+    // Resolve the probe destination through Xray, like subscription requests.
+    let proxy = ureq::Proxy::new(&format!("socks5h://{user}:{pass}@{socks}"))?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(Some(proxy))
         .timeout_global(Some(timeout))
@@ -169,15 +174,17 @@ pub fn via_socks_mode(socks: SocketAddr, user: &str, pass: &str, url: &str, head
         .max_idle_connections(if mode == ProxyPingMode::KeepAlive { 1 } else { 0 })
         .build()
         .into();
-    let attempts = if mode == ProxyPingMode::Default { 1 } else { 2 };
-    let mut best: Option<Duration> = None;
-    for attempt in 1..=attempts {
-        let drain = mode == ProxyPingMode::KeepAlive && attempt < attempts;
-        // A server that failed once is not asked again.
-        let elapsed = proxy_request(&agent, url, head, drain)?;
-        best = Some(best.map_or(elapsed, |previous| previous.min(elapsed)));
+    best_probe(mode, |drain| proxy_request(&agent, url, head, drain))
+}
+
+/// A second request can improve the measurement. A dropped keep-alive
+/// connection must not turn a successful first request into a failed probe.
+fn best_probe(mode: ProxyPingMode, mut request: impl FnMut(bool) -> Result<Duration>) -> Result<Duration> {
+    let first = request(mode == ProxyPingMode::KeepAlive)?;
+    if mode == ProxyPingMode::Default {
+        return Ok(first);
     }
-    best.ok_or_else(|| anyhow::anyhow!("нет ответа"))
+    Ok(request(false).map_or(first, |second| first.min(second)))
 }
 
 fn proxy_request(agent: &ureq::Agent, url: &str, head: bool, drain: bool) -> Result<Duration> {
@@ -199,7 +206,7 @@ fn proxy_request(agent: &ureq::Agent, url: &str, head: bool, drain: bool) -> Res
 /// before moving to it.
 pub fn check(server: &Server, s: &PingSettings, host: &Host) -> Result<Duration> {
     through_server(server, host, "failover", |socks, user, pass| {
-        via_socks_mode(socks, user, pass, &s.url, s.mode == PingMode::HttpHead, Duration::from_secs(5), s.proxy_mode)
+        via_socks_mode(socks, user, pass, &s.url, s.mode == PingMode::HttpHead, probe_timeout(s), s.proxy_mode)
     })
 }
 
@@ -226,6 +233,69 @@ pub fn sort_key(result: Option<&Result<Duration, String>>) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_probe_can_improve_but_not_invalidate_a_success() {
+        let first = Duration::from_millis(180);
+        for mode in [ProxyPingMode::KeepAlive, ProxyPingMode::Double] {
+            let mut attempts = vec![];
+            let result = best_probe(mode, |drain| {
+                attempts.push(drain);
+                if attempts.len() == 2 {
+                    bail!("connection closed");
+                }
+                Ok(first)
+            });
+            assert_eq!(result.unwrap(), first);
+            assert_eq!(attempts, [mode == ProxyPingMode::KeepAlive, false]);
+            assert!(best_probe(mode, |_| bail!("unreachable")).is_err());
+        }
+        let fast = Duration::from_millis(35);
+        let mut responses = [first, fast].into_iter();
+        assert_eq!(best_probe(ProxyPingMode::Double, |_| Ok(responses.next().unwrap())).unwrap(), fast);
+    }
+
+    #[test]
+    fn http_probe_sends_the_host_name_to_socks() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let timeout = Duration::from_secs(3);
+        let probe = std::thread::spawn(move || {
+            via_socks_mode(addr, "user", "pass", "http://probe.invalid/test", false, timeout, ProxyPingMode::Default)
+        });
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + timeout;
+        let mut stream = loop {
+            if let Ok((socket, _)) = listener.accept() {
+                break socket;
+            }
+            assert!(Instant::now() < deadline && !probe.is_finished(), "probe never reached SOCKS");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        let mut hello = [0; 2];
+        stream.read_exact(&mut hello).unwrap();
+        let mut methods = vec![0; hello[1] as usize];
+        stream.read_exact(&mut methods).unwrap();
+        stream.write_all(&[5, 2]).unwrap();
+        let mut auth = [0; 11];
+        stream.read_exact(&mut auth).unwrap();
+        assert_eq!(&auth, b"\x01\x04user\x04pass");
+        stream.write_all(&[1, 0]).unwrap();
+        let mut request = [0; 20];
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"\x05\x01\x00\x03\x0dprobe.invalid\x00\x50");
+        stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+            line.clear();
+        }
+        stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        probe.join().unwrap().unwrap();
+    }
 
     #[test]
     fn parses_ping_output() {

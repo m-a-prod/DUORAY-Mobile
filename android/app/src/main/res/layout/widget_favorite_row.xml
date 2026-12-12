@@ -24,13 +24,12 @@
         android:paddingStart="12dp"
         android:paddingEnd="12dp">
 
-        <TextView
+        <ImageView
             android:id="@+id/row_flag"
-            android:text="🇫🇮"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
             android:importantForAccessibility="no"
-            android:textSize="18sp" />
+            android:src="@drawable/widget_flag_fi" />
 
         <TextView
             android:id="@+id/row_name"
@@ -42,11 +41,12 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
+            android:fontFamily="sans-serif-medium"
             android:textSize="14sp" />
 
         <ImageView
             android:id="@+id/row_check"
-            android:tint="#FF381E72"
+            android:tint="#FFD0BCFF"
             android:layout_width="18dp"
             android:layout_height="18dp"
             android:layout_marginStart="8dp"

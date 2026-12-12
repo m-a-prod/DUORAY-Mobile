@@ -221,7 +221,7 @@ pub fn bytes(b: u64) -> String {
     if u == 0 { format!("{b} Б") } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
-fn local_time(unix: u64) -> String {
+pub fn local_time(unix: u64) -> String {
     use chrono::TimeZone;
     chrono::Local
         .timestamp_opt(unix as i64, 0)
@@ -354,6 +354,14 @@ mod tests {
         assert_eq!(due_for_update(&subs, &tried, &Default::default(), now), ["new"]);
         tried.insert("hourly".to_string(), now - UPDATE_RETRY);
         assert_eq!(due_for_update(&subs, &tried, &Default::default(), now), ["hourly", "new"]);
+        for hours in [1, 3, 6, 12, 24, 72] {
+            let interval = [("fresh".to_string(), hours)].into();
+            let fresh = &subs[1..2];
+            let deadline = now - 600 + u64::from(hours) * 3600;
+            assert_eq!(next_refresh_at(fresh, &tried, &interval, now), Some(deadline));
+            assert!(due_for_update(fresh, &tried, &interval, deadline - 1).is_empty());
+            assert_eq!(due_for_update(fresh, &tried, &interval, deadline), ["fresh"]);
+        }
         // next_refresh_at picks the earliest non-disabled subscription and respects failure retry.
         assert_eq!(next_refresh_at(&subs, &Default::default(), &Default::default(), now), Some(now - 100));
         let disabled: std::collections::HashMap<String, u32> = [("hourly".into(), 0), ("fresh".into(), 0), ("new".into(), 0), ("daily".into(), 0)].into();

@@ -38,11 +38,16 @@ pub struct MobileSettings {
     pub health_watchdog: bool,
     /// Restart Xray if its RSS exceeds this threshold in MB (0 disables).
     pub xray_ram_limit_mb: u32,
-    /// IPv6 handling for the VPN TUN: Off, Auto (probe-gated), or On.
+    /// IPv6 handling for the VPN TUN: Off (IPv4 only), Auto (probe-gated), or On.
+    /// A new key: 0.1.15 saved its default Auto as "ipv6", and with IPv6
+    /// through servers that have none sites broke; everyone starts from Off.
+    #[serde(rename = "ipv6_mode")]
     pub ipv6: Ipv6Mode,
     pub sort_by_ping: bool,
     pub policy: NetworkPolicy,
+    pub network_history: crate::netpolicy::NetworkHistory,
     pub apps: AppRules,
+    pub show_hidden_apps: bool,
     /// Speeds and the exit country in the notification while the app is
     /// closed: xray's counters are read every few seconds (src/status.rs).
     pub background_stats: bool,
@@ -179,7 +184,7 @@ pub fn new_password() -> String {
 
 impl Default for MobileSettings {
     fn default() -> Self {
-        Self { policy: NetworkPolicy::default(), apps: AppRules::default(), background_stats: true, mobile_ping_threads: 1,
+        Self { network_history: Default::default(), policy: NetworkPolicy::default(), apps: AppRules::default(), show_hidden_apps: false, background_stats: true, mobile_ping_threads: 1,
             wifi_ping_threads: 4,
             live_update: true,
             core: None,
@@ -196,7 +201,7 @@ impl Default for MobileSettings {
             bypass_captive_portal: true,
             health_watchdog: true,
             xray_ram_limit_mb: 0,
-            ipv6: Ipv6Mode::Auto,
+            ipv6: Ipv6Mode::Off,
             sort_by_ping: false,
             live_ping: true,
             kill_switch: false,

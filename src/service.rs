@@ -151,6 +151,7 @@ pub struct Snapshot {
     /// Key of the server in use (or being connected to).
     pub server: Option<String>,
     pub net: NetworkEnv,
+    pub network_epoch: u64,
     /// Set while connected.
     pub link: Option<Link>,
     /// The TUN is open: with the kill switch, also after a failure.
@@ -184,6 +185,15 @@ struct Service {
     retried: u64,
     /// The last network that was not "offline": what a rule switch compares with.
     online: NetworkEnv,
+    /// Android's handle of the physical network now (0: none) and of the
+    /// last one that was not "offline": another handle is another network,
+    /// even of the same kind, and the connection's sockets on the old one are dead.
+    net_handle: i64,
+    network_epoch: u64,
+    online_handle: i64,
+    recovery: RecoveryQueue,
+    /// When the TUN was last opened again for IPv6 (it is not, more than once a minute).
+    ipv6_rebuilt: Option<Instant>,
     /// The network the connection was turned on in (by hand or by «Подключаться
     /// без Wi-Fi»); switches between servers keep it. One made on mobile
     /// data ends back on Wi-Fi with «Отключать на Wi-Fi».
@@ -205,6 +215,7 @@ impl Service {
             status: self.status.clone(),
             server: self.server.clone(),
             net: self.net.clone(),
+            network_epoch: self.network_epoch,
             link: (self.status == Status::On).then(|| self.link.clone()).flatten(),
             tun: self.tun.is_some_and(|fd| fd != NO_TUN),
         }
@@ -270,7 +281,7 @@ impl Service {
     /// Records the failure, reports it (`kind`, with consent) and stops
     /// xray; the caller then closes the VPN.
     fn fail(&mut self, kind: &str, message: String) -> Option<Arc<dyn Platform>> {
-        log::warn!("connection failed: {message}");
+        log::warn!("connection failed: {}", crate::diag::sanitize(&message));
         crate::diag::auto(kind, &message);
         self.stop_failed(message)
     }
@@ -397,9 +408,9 @@ pub fn init(host: Host) {
         s.policy = settings.policy;
         s.apps = settings.apps;
         // Daily geoip (ru, ru-whitelist), weekly whitelist and game lists.
-        let (geo, bundled) = (host.geo(), host.assets.clone());
+        let background = host.clone();
         std::thread::spawn(move || {
-            if let Err(e) = geo.update(Some(&bundled), false) {
+            if let Err(e) = crate::geo::update(&background, false) {
                 log::warn!("geo update: {e:#}");
             }
         });
@@ -452,18 +463,20 @@ pub fn set_apps(apps: AppRules) {
         s.tun.is_some().then(|| s.platform.clone()).flatten()
     };
     if let Some(p) = platform {
+        crate::diag::log("tun rebuild: app rules");
         p.rebuild_vpn();
     }
 }
 
 /// Re-opens the TUN (its routes follow «Локальная сеть» and the hotspot
 /// proxy) when there is one.
-pub fn rebuild_tun() {
+pub fn rebuild_tun(reason: &'static str) {
     let platform = {
         let s = lock();
         s.tun.is_some().then(|| s.platform.clone()).flatten()
     };
     if let Some(p) = platform {
+        crate::diag::log(format!("tun rebuild: {reason}"));
         p.rebuild_vpn();
     }
 }
@@ -568,7 +581,7 @@ pub fn set_tunnel_mode(vpn_changed: bool) {
     };
     let Some(key) = key else { return };
     if !vpn_changed {
-        rebuild_tun();
+        rebuild_tun("tunnel mode");
         return start(key, "mode changed");
     }
     disconnect();
@@ -841,6 +854,7 @@ pub fn on_tun_up(fd: RawFd) -> bool {
 
 /// The platform closed the TUN (disconnect, another VPN took over, ...).
 pub fn on_tun_down() {
+    crate::ipv6::tun_closed();
     let mut s = lock();
     s.tun = None;
     s.attempt += 1;
@@ -877,23 +891,48 @@ pub fn on_vpn_denied() {
     s.notify();
 }
 
-pub fn on_network(net: NetworkEnv) {
+/// The physical network changed (the platform reports it once it settles,
+/// and never the VPN itself). `handle` tells one network from another of
+/// the same kind; 0 with no network.
+pub fn on_network(net: NetworkEnv, handle: i64, has_ipv6: bool, ipv6_key: String) {
     enum Next {
         Start(String, &'static str),
         Stop,
+        Follow,
     }
     let next = {
         let mut s = lock();
-        if s.net == net {
+        if net.kind == NetKind::Offline {
+            crate::ipv6::offline();
+        } else {
+            crate::ipv6::set_network(has_ipv6, ipv6_key);
+        }
+        if s.net == net && s.net_handle == handle {
+            // Android can add or remove an IPv6 route on the same handle.
+            drop(s);
+            follow_ipv6();
             return;
         }
-        log::info!("network: {}", net.describe());
+        log::info!("network: {:?}", net.kind);
         // The kind only: a Wi-Fi name says where the user is.
         crate::diag::log(format!("network: {:?}", net.kind));
         let blip = net.kind == NetKind::Offline;
         let same = net.kind == s.online.kind && (net.ssid.is_none() || net.ssid == s.online.ssid);
         let came_online = s.net.kind == NetKind::Offline && net.kind != NetKind::Offline;
+        // Another network under the connection, not the one that blinked.
+        // A return after a confirmed offline also needs fresh sockets, even
+        // when Android kept the same network handle.
+        let moved = !blip && s.online_handle != 0 && (handle != s.online_handle || came_online);
+        if handle != s.net_handle || net.kind != s.net.kind {
+            s.network_epoch = s.network_epoch.wrapping_add(1);
+            s.recovery.pending = None;
+            WAKE.notify_one();
+        }
         s.net = net.clone();
+        s.net_handle = handle;
+        if !blip {
+            s.online_handle = handle;
+        }
         s.notify();
         if came_online && !crate::status::window_open() {
             crate::app::subscriptions::maybe_refresh_in_background();
@@ -901,46 +940,166 @@ pub fn on_network(net: NetworkEnv) {
         // A moment offline (switching networks, a VPN coming up) changes
         // nothing; nor does the same Wi-Fi coming back, with or without its
         // name (Android hides it in some reports).
-        if blip || same {
+        let action = if blip || same {
             if !blip && net.ssid.is_some() {
                 s.online = net;
             }
-            return;
-        }
-        // Off Wi-Fi onto mobile data with nothing connected: «Подключаться
-        // без Wi-Fi» connects (to the network's server, else the last one).
-        let left_wifi = s.online.kind == NetKind::Wifi && net.kind == NetKind::Mobile;
-        // Back on Wi-Fi: a connection made on mobile data ends («Отключать на
-        // Wi-Fi»); one turned on by hand on Wi-Fi stays.
-        // (From nothing known yet too: Android restarted the app at home.)
-        let back_on_wifi = s.online.kind != NetKind::Wifi && net.kind == NetKind::Wifi;
-        let auto = CONNECT_OFF_WIFI.load(Ordering::Relaxed);
-        s.online = net;
-        // A new network: its rule counts again.
-        s.manual = None;
-        let on = s.active() || (matches!(s.status, Status::Failed(_)) && s.tun.is_some());
-        if left_wifi && auto && s.status == Status::Off {
-            set_connected_on(&mut s, Some(NetKind::Mobile));
-            let last = s.host.as_ref().and_then(|h| Store::load(&h.store()).ok()).and_then(|st| st.settings.last_server);
-            living_target(&mut s).or(last).map(|key| Next::Start(key, "left Wi-Fi"))
-        } else if back_on_wifi && auto && DISCONNECT_ON_WIFI.load(Ordering::Relaxed) && on && s.connected_on == Some(NetKind::Mobile) {
-            Some(Next::Stop)
+            // The same kind of network, but another one (a new cell
+            // session, another access point): the rules stay, the sockets
+            // do not.
+            if !moved {
+                return;
+            }
+            Some(Next::Follow)
         } else {
-            wanted_switch(&mut s).map(|key| Next::Start(key, "network rule"))
+            // Off Wi-Fi onto mobile data with nothing connected: «Подключаться
+            // без Wi-Fi» connects (to the network's server, else the last one).
+            let left_wifi = s.online.kind == NetKind::Wifi && net.kind == NetKind::Mobile;
+            // Back on Wi-Fi: a connection made on mobile data ends («Отключать на
+            // Wi-Fi»); one turned on by hand on Wi-Fi stays.
+            // (From nothing known yet too: Android restarted the app at home.)
+            let back_on_wifi = s.online.kind != NetKind::Wifi && net.kind == NetKind::Wifi;
+            let auto = CONNECT_OFF_WIFI.load(Ordering::Relaxed);
+            s.online = net;
+            // A new network: its rule counts again.
+            s.manual = None;
+            let on = s.active() || (matches!(s.status, Status::Failed(_)) && s.tun.is_some());
+            if left_wifi && auto && s.status == Status::Off {
+                set_connected_on(&mut s, Some(NetKind::Mobile));
+                let last = s.host.as_ref().and_then(|h| {
+                    let store = Store::load(&h.store()).ok()?;
+                    let settings = MobileSettings::load(&h.settings());
+                    settings.network_history.mobile
+                        .filter(|k| !settings.no_failover.contains(k) && servers::find(&store, k).is_some())
+                        .or(store.settings.last_server)
+                });
+                living_target(&mut s).or(last).map(|key| Next::Start(key, "left Wi-Fi"))
+            } else if back_on_wifi && auto && DISCONNECT_ON_WIFI.load(Ordering::Relaxed) && on && s.connected_on == Some(NetKind::Mobile) {
+                Some(Next::Stop)
+            } else {
+                wanted_switch(&mut s).map(|key| Next::Start(key, "network rule")).or(moved.then_some(Next::Follow))
+            }
+        };
+        if matches!(action, Some(Next::Follow)) {
+            schedule_recovery(&mut s, true, Duration::from_secs(1));
         }
+        action
     };
     match next {
-        Some(Next::Start(key, why)) => start(key, why),
+        Some(Next::Start(key, why)) => {
+            start(key, why);
+            // Switching by rule already refreshes sockets, but a cached IPv6
+            // verdict may also require different routes on the existing TUN.
+            follow_ipv6();
+        }
         Some(Next::Stop) => {
             crate::diag::log("disconnect: back on Wi-Fi");
             disconnect();
         }
-        None => {}
+        Some(Next::Follow) => {}
+        None => follow_ipv6(),
     }
 }
 
+/// Only the newest physical network matters. A probe may join a pending
+/// handover, but must never replace it with a weaker IPv6-only action.
+#[derive(Default)]
+struct RecoveryQueue {
+    pending: Option<Recovery>,
+}
+
+#[derive(Clone, Copy)]
+struct Recovery {
+    due: Instant,
+    handover: bool,
+    epoch: u64,
+    attempt: u64,
+}
+
+impl RecoveryQueue {
+    fn push(&mut self, job: Recovery) {
+        if let Some(old) = self.pending
+            && old.epoch == job.epoch && old.attempt == job.attempt
+            && !job.handover && (old.handover || old.due <= job.due)
+        {
+            return;
+        }
+        self.pending = Some(job);
+    }
+}
+
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn schedule_recovery(s: &mut Service, handover: bool, delay: Duration) {
+    static WORKER: std::sync::Once = std::sync::Once::new();
+    WORKER.call_once(|| {
+        std::thread::spawn(recovery_worker);
+    });
+    s.recovery.push(Recovery {
+        due: Instant::now() + delay,
+        handover,
+        epoch: s.network_epoch,
+        attempt: s.attempt,
+    });
+    WAKE.notify_one();
+}
+
+fn recovery_worker() {
+    let mut s = lock();
+    loop {
+        let Some(job) = s.recovery.pending else {
+            s = WAKE.wait(s).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        let remaining = job.due.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            s = WAKE.wait_timeout(s, remaining).unwrap_or_else(|e| e.into_inner()).0;
+            continue;
+        }
+        s.recovery.pending = None;
+        if job.epoch != s.network_epoch || job.attempt != s.attempt || s.net.kind == NetKind::Offline || !s.active() {
+            continue;
+        }
+        if s.tun.is_some_and(|fd| fd >= 0) && crate::ipv6::tun_mismatch() {
+            let wait = reserve_ipv6_rebuild(&mut s.ipv6_rebuilt, Instant::now());
+            if wait.is_zero() {
+                drop(s);
+                rebuild_tun(if job.handover { "network IPv6" } else { "IPv6 probe or route" });
+                s = lock();
+                continue;
+            }
+            schedule_recovery(&mut s, false, wait);
+        }
+        if job.handover && s.status == Status::On && s.xray.is_some() && matches!(s.tun, Some(fd) if fd >= 0 || fd == NO_TUN) {
+            s.launched = None;
+            drop(s);
+            crate::diag::log("network changed: xray restarted");
+            launch(job.attempt);
+            s = lock();
+        }
+    }
+}
+
+pub fn follow_ipv6() {
+    let mut s = lock();
+    if s.net.kind != NetKind::Offline && s.active() && s.tun.is_some_and(|fd| fd >= 0) && crate::ipv6::tun_mismatch() {
+        schedule_recovery(&mut s, false, Duration::ZERO);
+    }
+}
+
+// Called under the service lock by both the probe and the network callback.
+fn reserve_ipv6_rebuild(last: &mut Option<Instant>, now: Instant) -> Duration {
+    let wait = last.map_or(Duration::ZERO, |at| Duration::from_secs(60).saturating_sub(now.duration_since(at)));
+    if wait.is_zero() {
+        *last = Some(now);
+    }
+    wait
+}
+
 fn write_config(host: &Host, key: &str) -> Result<Option<(String, Link)>> {
-    let store = Store::load(&host.store()).context("store.json")?;
+    let mut store = Store::load(&host.store()).context("store.json")?;
+    // Ignore desktop game bypasses on Android without changing saved profiles.
+    store.settings.routing.simple.games.clear();
     let Some((sub, server)) = servers::for_connection(&store, key) else {
         return Ok(None);
     };
@@ -1058,6 +1217,16 @@ pub fn mobile_config(mut config: Value) -> Value {
         routing::Target::Balancer(tag) => dns_rule["balancerTag"] = json!(tag),
     }
     if let Some(rules) = config["routing"]["rules"].as_array_mut() {
+        // The local SOCKS port is separate from the TUN, but a panel may
+        // select its balancer only for traffic tagged "socks".
+        for rule in rules.iter_mut() {
+            if let Some(tags) = rule.get_mut("inboundTag").and_then(Value::as_array_mut)
+                && tags.iter().any(|t| t == "socks")
+                && !tags.iter().any(|t| t == APP_INBOUND)
+            {
+                tags.push(json!(APP_INBOUND));
+            }
+        }
         rules.insert(0, dns_rule);
     } else {
         config["routing"]["rules"] = json!([dns_rule]);
@@ -1069,6 +1238,31 @@ pub fn mobile_config(mut config: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burst_keeps_only_latest_handover_and_absorbs_probes() {
+        let mut queue = RecoveryQueue::default();
+        let now = Instant::now();
+        for epoch in 1..=95 {
+            let job = Recovery { due: now + Duration::from_secs(1), handover: true, epoch, attempt: 2 };
+            queue.push(job);
+            queue.push(Recovery { due: now, handover: false, ..job });
+        }
+        let job = queue.pending.take().unwrap();
+        assert_eq!(job.epoch, 95);
+        assert!(job.handover);
+        assert_eq!(job.due, now + Duration::from_secs(1));
+        assert!(queue.pending.is_none());
+    }
+
+    #[test]
+    fn network_and_probe_share_the_ipv6_cooldown() {
+        let mut last = None;
+        let now = Instant::now();
+        assert_eq!(reserve_ipv6_rebuild(&mut last, now), Duration::ZERO);
+        assert_eq!(reserve_ipv6_rebuild(&mut last, now + Duration::from_secs(1)), Duration::from_secs(59));
+        assert_eq!(reserve_ipv6_rebuild(&mut last, now + Duration::from_secs(60)), Duration::ZERO);
+    }
 
     #[test]
     fn a_rule_for_a_server_that_left_the_subscription_asks_for_nothing() {
@@ -1107,6 +1301,24 @@ mod tests {
         assert_eq!(c["routing"]["rules"][0]["outboundTag"], API_TAG);
         assert_eq!(c["routing"]["rules"][1]["port"], "53");
         assert_eq!(c["policy"]["system"]["statsInboundUplink"], true);
+    }
+
+    #[test]
+    fn app_requests_follow_the_panel_socks_balancer() {
+        let c = mobile_config(json!({
+            "inbounds": [{"tag": "socks"}],
+            "routing": {"rules": [
+                {"inboundTag": ["dns-internal"], "outboundTag": "dns"},
+                {"inboundTag": ["socks"], "balancerTag": "pool"},
+                {"outboundTag": "direct"}
+            ]}
+        }));
+        let rules = &c["routing"]["rules"];
+        assert_eq!(rules[0]["inboundTag"], json!(["socks"]));
+        assert_eq!(rules[1]["inboundTag"], json!(["dns-internal"]));
+        assert_eq!(rules[2]["inboundTag"], json!(["socks", APP_INBOUND]));
+        assert_eq!(rules[2]["balancerTag"], "pool");
+        assert!(rules[3].get("inboundTag").is_none());
     }
 
     #[test]

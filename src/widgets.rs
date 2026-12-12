@@ -10,7 +10,7 @@ use duoray_core::server::display_name;
 use duoray_core::store::Store;
 use serde_json::{Value, json};
 
-use crate::{servers, status};
+use crate::servers;
 
 /// Pinned servers a widget can show at most.
 const FAVORITES: usize = 6;
@@ -22,7 +22,7 @@ pub fn write(data_dir: &Path, store: &Store) {
     let entry = |key: &str| {
         let (_, server) = servers::find(store, key)?;
         let (flag, name) = display_name(&server.name);
-        Some(json!({ "key": key, "name": name, "flag": flag.as_deref().map(status::flag_emoji).unwrap_or_default() }))
+        Some(json!({ "key": key, "name": name, "flag": flag.unwrap_or_default() }))
     };
     let favorites: Vec<Value> = store.settings.favorites.iter().filter_map(|k| entry(k)).take(FAVORITES).collect();
     let last = store.settings.last_server.as_deref().and_then(entry);

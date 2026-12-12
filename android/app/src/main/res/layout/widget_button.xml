@@ -24,8 +24,8 @@
         android:padding="4dp">
 
         <FrameLayout
-            android:layout_width="48dp"
-            android:layout_height="48dp">
+            android:layout_width="40dp"
+            android:layout_height="40dp">
 
             <ImageView
                 android:id="@+id/power_bg"
@@ -47,11 +47,12 @@
 
         <TextView
             android:id="@+id/label"
-            android:text="Финляндия"
+            android:text="@string/widget_short_on"
             android:textColor="#FFE6E1E5"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
+            android:layout_marginTop="2dp"
+            android:fontFamily="sans-serif-medium"
             android:ellipsize="end"
             android:maxLines="1"
             android:textSize="12sp" />

@@ -32,7 +32,7 @@ impl Platform for Preview {
     }
 
     fn request_wifi_names(&self) {
-        service::on_network(NetworkEnv { kind: NetKind::Wifi, ssid: Some("Home".into()) });
+        service::on_network(NetworkEnv { kind: NetKind::Wifi, ssid: Some("Home".into()) }, 1, false, String::new());
     }
 
     fn open_url(&self, url: &str) {
@@ -46,7 +46,7 @@ impl Platform for Preview {
     fn list_apps(&self) -> Vec<AppInfo> {
         [("Telegram", "org.telegram.messenger"), ("Сбербанк", "ru.sberbankmobile"), ("Госуслуги", "ru.rostel"), ("YouTube", "com.google.android.youtube")]
             .into_iter()
-            .map(|(label, package)| AppInfo { package: package.into(), label: label.into(), icon: String::new() })
+            .map(|(label, package)| AppInfo { hidden: false, package: package.into(), label: label.into(), icon: String::new() })
             .collect()
     }
 }
@@ -67,7 +67,7 @@ pub fn main() -> Result<()> {
         model: "DUORAY preview".into(),
     });
     service::set_platform(Arc::new(Preview));
-    service::on_network(NetworkEnv { kind: NetKind::Wifi, ssid: None });
+    service::on_network(NetworkEnv { kind: NetKind::Wifi, ssid: None }, 1, false, String::new());
 
     let page = std::env::var("DUORAY_PAGE").ok().and_then(|p| p.parse().ok()).unwrap_or(0);
     let shot = std::env::var_os("DUORAY_SHOT").map(PathBuf::from);

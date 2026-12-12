@@ -21,7 +21,7 @@
         android:orientation="vertical"
         android:paddingStart="12dp"
         android:paddingTop="8dp"
-        android:paddingEnd="8dp"
+        android:paddingEnd="12dp"
         android:paddingBottom="10dp">
 
         <LinearLayout
@@ -45,6 +45,8 @@
                     android:textColor="#FFE6E1E5"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:maxLines="1"
+                    android:ellipsize="end"
                     android:text="@string/widget_favorites"
                     android:textSize="16sp"
                     android:textStyle="bold" />

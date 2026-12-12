@@ -33,17 +33,25 @@ object Native {
     }
 
     /** geoip.dat and geosite.dat from the APK, copied once per install or update. */
+    @Synchronized
     private fun copyGeoData(context: Context) {
         val dir = File(context.filesDir, "xray").apply { mkdirs() }
         val stamp = File(dir, ".installed")
         val installed = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime.toString()
-        if (stamp.exists() && stamp.readText() == installed) return
-        for (name in context.assets.list("xray").orEmpty()) {
+        val files = listOf("geoip.dat", "geosite.dat").map { File(dir, it) }
+        fun signature() = installed + files.joinToString { ":${it.length()}" }
+        if (files.all { it.length() > 0 } && stamp.isFile && stamp.readText() == signature()) return
+        // Xray may already be reading the previous database. Publish only
+        // complete copies, and repair a missing or truncated file on boot.
+        for (file in files) {
+            val name = file.name
+            val tmp = File(dir, "$name.tmp")
             context.assets.open("xray/$name").use { input ->
-                File(dir, name).outputStream().use { input.copyTo(it) }
+                tmp.outputStream().use { input.copyTo(it) }
             }
+            check(tmp.length() > 0 && tmp.renameTo(file)) { "Failed to install $name" }
         }
-        stamp.writeText(installed)
+        stamp.writeText(signature())
     }
 
     /**
@@ -102,8 +110,9 @@ object Native {
     @JvmStatic external fun nextRefreshAtMs(): Long
     @JvmStatic external fun exactAlarmGranted(granted: Boolean)
     @JvmStatic external fun oemAutostart(required: Boolean, granted: Boolean)
-    @JvmStatic external fun networkIpv6(hasIpv6: Boolean, netKey: String)
+    /** Whether the TUN being opened gets IPv6; Rust remembers the answer. */
     @JvmStatic external fun ipv6Enabled(): Boolean
+    @JvmStatic external fun privateInTun(): Boolean
     @JvmStatic external fun autoConnectOnBoot(recoverAfterUpdate: Boolean)
 
     @JvmStatic external fun init(filesDir: String, nativeLibraryDir: String, deviceId: String, osVersion: String, model: String)
@@ -121,8 +130,11 @@ object Native {
     /** What the QR scanner read. */
     @JvmStatic external fun scanned(text: String)
 
-    /** kind: 0 offline, 1 Wi-Fi, 2 mobile, 3 other. */
-    @JvmStatic external fun networkChanged(kind: Int, ssid: String?)
+    /**
+     * The physical network (never the VPN): kind 0 offline, 1 Wi-Fi, 2 mobile,
+     * 3 other; its handle; whether it has global IPv6, keyed by its prefix.
+     */
+    @JvmStatic external fun networkChanged(kind: Int, ssid: String?, handle: Long, hasIpv6: Boolean, ipv6Key: String)
 
     /** 0 no location access, 1 approximate only, 2 precise but location off, 3 Wi-Fi names readable. */
     @JvmStatic external fun wifiAccess(code: Int)

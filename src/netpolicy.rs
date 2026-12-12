@@ -29,6 +29,53 @@ impl NetKind {
     }
 }
 
+/// Last working tunnel per transport. No SSIDs or network handles are saved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkHistory {
+    pub wifi: Option<String>,
+    pub mobile: Option<String>,
+}
+
+impl NetworkHistory {
+    pub fn get(&self, kind: NetKind) -> Option<&str> {
+        match kind {
+            NetKind::Wifi => self.wifi.as_deref(),
+            NetKind::Mobile => self.mobile.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn remember(&mut self, kind: NetKind, key: &str) -> bool {
+        let slot = match kind {
+            NetKind::Wifi => &mut self.wifi,
+            NetKind::Mobile => &mut self.mobile,
+            _ => return false,
+        };
+        if slot.as_deref() == Some(key) {
+            return false;
+        }
+        *slot = Some(key.to_owned());
+        true
+    }
+
+    pub fn reconcile(&mut self, moved: &std::collections::HashMap<String, String>, alive: impl Fn(&str) -> bool) -> bool {
+        let mut changed = false;
+        for slot in [&mut self.wifi, &mut self.mobile] {
+            let Some(key) = slot else { continue };
+            if let Some(new) = moved.get(key) {
+                key.clone_from(new);
+                changed = true;
+            }
+            if !alive(key) {
+                *slot = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 /// The network the phone uses now (not the VPN itself).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkEnv {
@@ -126,6 +173,21 @@ pub fn normalize_ssid(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_is_separate_and_tracks_subscription_changes() {
+        let mut h = NetworkHistory::default();
+        assert!(h.remember(NetKind::Wifi, "home"));
+        assert!(!h.remember(NetKind::Wifi, "home"));
+        assert!(h.remember(NetKind::Mobile, "cell"));
+        assert!(!h.remember(NetKind::Offline, "lost"));
+        assert_eq!(h.get(NetKind::Wifi), Some("home"));
+        assert_eq!(h.get(NetKind::Mobile), Some("cell"));
+        let mut h: NetworkHistory = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+        assert!(h.reconcile(&[("cell".into(), "new".into())].into(), |k| k == "new"));
+        assert_eq!(h.get(NetKind::Mobile), Some("new"));
+        assert_eq!(h.get(NetKind::Wifi), None);
+    }
+
     use super::*;
 
     fn wifi(ssid: Option<&str>) -> NetworkEnv {

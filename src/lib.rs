@@ -8,6 +8,7 @@ mod deeplink;
 mod diag;
 mod exit;
 mod flags;
+mod geo;
 mod grpc;
 mod ipv6;
 mod netpolicy;

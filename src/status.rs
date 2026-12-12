@@ -280,11 +280,16 @@ fn poll(link: Link, server: String, key: String) {
     let mut last_api_check = Instant::now();
     let mut last_ram_check = Instant::now();
     let mut last_sub_check = Instant::now();
+    let mut first_check = true;
     loop {
         std::thread::sleep(Duration::from_secs(3));
         let now = service::snapshot();
         if now.status != Status::On || now.link.as_ref() != Some(&link) {
             return;
+        }
+        if first_check {
+            first_check = false;
+            crate::app::subscriptions::retry_after_connect();
         }
         let (watchdog_on, ram_limit_mb) = service::health_watchdog_config();
         let show_stats = !window_open() && screen_on() && BACKGROUND_STATS.load(Ordering::Relaxed);

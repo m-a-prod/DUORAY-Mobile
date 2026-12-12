@@ -59,6 +59,25 @@ export struct AppRow {
     checked: bool,
 }
 
+export struct RuleRow {
+    enabled: bool,
+    // 0 via VPN, 1 direct, 2 block.
+    action: int,
+    action-title: string,
+    summary: string,
+    domains: string,
+    ips: string,
+    ports: string,
+    // 0 any, 1 tcp, 2 udp.
+    network: int,
+}
+
+export struct GeoRow {
+    source: string,
+    tag: string,
+    value: string,
+}
+
 export struct ThemeSwatch {
     name: string,
     bg: color,
@@ -200,6 +219,7 @@ export global AppState {
     // Routing: apps. app-mode 0 all, 1 all but the checked, 2 only the checked.
     in property <int> app-mode;
     in property <int> app-count;
+    in property <bool> show-hidden-apps;
     in property <[AppRow]> apps;
     // Routing: the desktop's simple switches.
     in property <bool> ru-direct;
@@ -207,6 +227,19 @@ export global AppState {
     in property <bool> lan-direct: true;
     in property <bool> bypass-captive-portal: true;
     in property <bool> apps-loading;
+    // Routing profiles, custom rules and geo lists.
+    in property <bool> routing-advanced;
+    in property <[string]> routing-profiles;
+    in property <int> routing-profile-index;
+    in-out property <string> routing-profile-name;
+    in property <int> routing-default-action;
+    in property <bool> routing-keep-panel: true;
+    in property <int> routing-domain-strategy;
+    in property <[RuleRow]> routing-rules;
+    in property <string> routing-geo-status;
+    in property <bool> routing-geo-busy;
+    in property <[GeoRow]> routing-geo-results;
+    in property <string> routing-geo-search-status;
     // Settings.
     in property <[ThemeSwatch]> themes;
     in property <int> text-scale: 100;
@@ -236,6 +269,7 @@ export global AppState {
     // The shown subscription's own identity: 0 as in settings, 1 DUORAY, 2 Happ.
     in property <int> sub-hours;
     in property <int> sub-panel-hours: 12;
+    in property <string> sub-next;
     in property <int> sub-id-mode;
     in property <string> sub-hwid;
     in property <string> sub-happ-ua;
@@ -273,7 +307,7 @@ export global AppState {
     in property <bool> health-watchdog: true;
     in property <int> xray-ram-limit;
     // IPv6 mode: 0 Off, 1 Auto, 2 On.
-    in property <int> ipv6-mode: 1;
+    in property <int> ipv6-mode: 0;
     // Follow provider `mxray-min/max-core-version` headers when connecting.
     in property <bool> follow-core-requirements: true;
     in property <bool> quiet-notification;
@@ -347,6 +381,21 @@ export global Actions {
     callback set-app-mode(int);
     callback toggle-app(string);
     callback filter-apps(string);
+    callback show-hidden-apps(bool);
+    callback set-routing-advanced(bool);
+    callback routing-select-profile(int);
+    callback routing-add-profile();
+    callback routing-remove-profile();
+    callback routing-profile-name(string);
+    callback routing-default-action(int);
+    callback routing-keep-panel(bool);
+    callback routing-domain-strategy(int);
+    callback routing-rule-edited(int, RuleRow);
+    callback routing-rule-removed(int);
+    callback routing-rule-moved(int, int);
+    callback routing-add-rule();
+    callback routing-update-geo();
+    callback routing-geo-search(string);
     callback set-theme(int);
     callback set-text-scale(int);
     callback set-ping-mode(int);
@@ -1037,6 +1086,7 @@ component HeaderCard inherits Card {
                 font-size: Theme.fs-caption;
                 color: Theme.muted;
                 overflow: elide;
+                horizontal-stretch: 1;
             }
         }
         if AppState.show-usage-row: HorizontalLayout {
@@ -1499,12 +1549,308 @@ component ChoiceRow inherits Rectangle {
     }
 }
 
+component FieldBox inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in-out property <string> text;
+    in property <bool> multiline;
+    callback edited();
+    spacing: 6px;
+    Text {
+        text: root.label;
+        font-size: Theme.fs-caption;
+        font-weight: 600;
+        color: Theme.muted;
+    }
+    Rectangle {
+        height: root.multiline ? 96px : 42px;
+        border-radius: 10px;
+        background: Theme.bg;
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? Theme.accent : Theme.line;
+        input := TextInput {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            text <=> root.text;
+            single-line: !root.multiline;
+            wrap: root.multiline ? char-wrap : no-wrap;
+            vertical-alignment: root.multiline ? top : center;
+            font-size: Theme.fs-small;
+            color: Theme.fg;
+            edited => {
+                root.edited();
+            }
+        }
+        if input.text == "": Text {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            text: root.placeholder;
+            font-size: Theme.fs-caption;
+            color: Theme.muted;
+            vertical-alignment: root.multiline ? top : center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component RuleCard inherits Card {
+    in property <int> index;
+    in property <RuleRow> rule;
+    callback edit();
+    TouchArea {
+        clicked => {
+            root.edit();
+        }
+    }
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 4px;
+            Text {
+                text: root.rule.action-title;
+                font-size: Theme.fs-body;
+                font-weight: 600;
+                color: root.rule.action == 2 ? Theme.danger : root.rule.action == 1 ? Theme.ok : Theme.accent;
+            }
+            Text {
+                text: root.rule.summary;
+                font-size: Theme.fs-caption;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Switch {
+                checked: root.rule.enabled;
+                toggled => {
+                    Actions.routing-rule-edited(root.index, {
+                        enabled: self.checked,
+                        action: root.rule.action,
+                        action-title: root.rule.action-title,
+                        summary: root.rule.summary,
+                        domains: root.rule.domains,
+                        ips: root.rule.ips,
+                        ports: root.rule.ports,
+                        network: root.rule.network,
+                    });
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.chevron;
+                label: "Изменить правило";
+                tint: Theme.muted;
+                clicked => {
+                    root.edit();
+                }
+            }
+        }
+    }
+}
+
+component RuleEditor inherits Rectangle {
+    in-out property <int> index;
+    callback close();
+    background: Theme.bg;
+    TouchArea { }
+    property <bool> enabled: true;
+    property <int> action;
+    property <int> network;
+    property <string> domains;
+    property <string> ips;
+    property <string> ports;
+
+    function load() {
+        if (root.index < 0 || root.index >= AppState.routing-rules.length) {
+            return;
+        }
+        let rule = AppState.routing-rules[root.index];
+        root.enabled = rule.enabled;
+        root.action = rule.action;
+        root.network = rule.network;
+        root.domains = rule.domains;
+        root.ips = rule.ips;
+        root.ports = rule.ports;
+    }
+    init => {
+        root.load();
+    }
+    function commit() {
+        if (root.index < 0 || root.index >= AppState.routing-rules.length) {
+            return;
+        }
+        Actions.routing-rule-edited(root.index, {
+            enabled: root.enabled,
+            action: root.action,
+            action-title: root.action == 0 ? "Через VPN" : root.action == 1 ? "Напрямую" : "Блокировать",
+            summary: "",
+            domains: root.domains,
+            ips: root.ips,
+            ports: root.ports,
+            network: root.network,
+        });
+    }
+
+    VerticalLayout {
+        PageHeader {
+            text: "Правило";
+            back => {
+                root.close();
+            }
+        }
+        Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: editor.preferred-height;
+            editor := VerticalLayout {
+                padding: 12px;
+                padding-bottom: 32px;
+                spacing: 12px;
+                alignment: start;
+                Card {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 14px;
+                        ToggleRow {
+                            title: "Правило включено";
+                            hint: "Выключенное правило остаётся в профиле, но не участвует в маршрутизации.";
+                            checked <=> root.enabled;
+                            toggled => {
+                                root.commit();
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Действие";
+                                font-size: Theme.fs-caption;
+                                font-weight: 600;
+                                color: Theme.muted;
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                for label[i] in ["Через VPN", "Напрямую", "Блокировать"]: Segment {
+                                    text: label;
+                                    active: root.action == i;
+                                    clicked => {
+                                        root.action = i;
+                                        root.commit();
+                                    }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Сеть";
+                                font-size: Theme.fs-caption;
+                                font-weight: 600;
+                                color: Theme.muted;
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                for label[i] in ["TCP и UDP", "TCP", "UDP"]: Segment {
+                                    text: label;
+                                    active: root.network == i;
+                                    clicked => {
+                                        root.network = i;
+                                        root.commit();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+                        FieldBox {
+                            label: "Домены и списки сайтов";
+                            placeholder: "example.com, domain:ru, geosite:category-ru";
+                            multiline: true;
+                            text <=> root.domains;
+                            edited => {
+                                root.commit();
+                            }
+                        }
+                        FieldBox {
+                            label: "IP-адреса, CIDR и geoip";
+                            placeholder: "geoip:ru, geoip:private, 192.168.0.0/16";
+                            multiline: true;
+                            text <=> root.ips;
+                            edited => {
+                                root.commit();
+                            }
+                        }
+                        FieldBox {
+                            label: "Порты";
+                            placeholder: "443 или 80,443,1000-2000";
+                            text <=> root.ports;
+                            edited => {
+                                root.commit();
+                            }
+                        }
+                        Text {
+                            text: "Несколько значений — через запятую, пробел или с новой строки. Условия одного правила работают вместе (AND). Пустые поля не ограничивают правило.";
+                            font-size: Theme.fs-caption;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "Выше";
+                        enabled: root.index > 0;
+                        clicked => {
+                            Actions.routing-rule-moved(root.index, -1);
+                            root.index -= 1;
+                            root.load();
+                        }
+                    }
+                    Button {
+                        text: "Ниже";
+                        enabled: root.index + 1 < AppState.routing-rules.length;
+                        clicked => {
+                            Actions.routing-rule-moved(root.index, 1);
+                            root.index += 1;
+                            root.load();
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "Удалить";
+                        danger: true;
+                        clicked => {
+                            Actions.routing-rule-removed(root.index);
+                            root.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component RoutingPage inherits Rectangle {
     in property <length> bottom-inset;
     // The side padding: more on a wide screen, keeping a centered column.
     in property <length> side: 12px;
     callback pick(int);
     callback open-apps();
+    callback edit-rule(int);
+    callback delete-profile();
+    property <string> geo-query;
     background: Theme.bg;
     VerticalLayout {
         PageTitle {
@@ -1514,8 +1860,14 @@ component RoutingPage inherits Rectangle {
         Flickable {
             vertical-stretch: 1;
             content-width: self.width;
-            content-height: content.preferred-height;
+            // Wrapped descriptions and repeated rows can extend beyond the
+            // preferred height. Scroll to the actual bottom of the last card.
+            content-height: network-card.y + network-card.height + root.bottom-inset + 12px;
             content := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: root.width;
+                height: self.preferred-height;
                 padding: 12px;
                 padding-left: root.side;
                 padding-right: root.side;
@@ -1523,17 +1875,28 @@ component RoutingPage inherits Rectangle {
                 padding-bottom: root.bottom-inset + 12px;
                 spacing: 10px;
                 alignment: start;
+                Card {
+                    ToggleRow {
+                        padding: 14px;
+                        title: "Продвинутая маршрутизация";
+                        hint: "Профили и собственные правила, как в настольной DUORAY. Простые переключатели остаются сохранёнными и работают при возврате.";
+                        checked: AppState.routing-advanced;
+                        toggled(on) => {
+                            Actions.set-routing-advanced(on);
+                        }
+                    }
+                }
                 HorizontalLayout {
                     padding-left: 6px;
                     SectionLabel {
-                        text: "НАПРЯМУЮ";
+                        text: AppState.routing-advanced ? "НЕЗАВИСИМО ОТ ПРАВИЛ" : "НАПРЯМУЮ";
                     }
                 }
                 Card {
                     VerticalLayout {
                         padding: 14px;
                         spacing: 14px;
-                        ToggleRow {
+                        if !AppState.routing-advanced: ToggleRow {
                             title: "Российские сайты";
                             hint: "Все российские IP-адреса и сайты .ru, .рф, .su: Госуслуги, банки, маркетплейсы, видео. Они видят вас как обычно и работают быстрее. На мобильном интернете с белыми списками операторов сайты не из списка напрямую не откроются: там включайте «Белый список».";
                             checked: AppState.ru-direct;
@@ -1541,8 +1904,8 @@ component RoutingPage inherits Rectangle {
                                 Actions.set-direct(0, on);
                             }
                         }
-                        Divider { }
-                        ToggleRow {
+                        if !AppState.routing-advanced: Divider { }
+                        if !AppState.routing-advanced: ToggleRow {
                             title: "Белый список";
                             hint: "Только сайты из белых списков мобильных операторов: те, что открываются даже при ограничениях мобильного интернета. Остальные российские сайты пойдут через VPN.";
                             checked: AppState.whitelist-direct;
@@ -1550,8 +1913,8 @@ component RoutingPage inherits Rectangle {
                                 Actions.set-direct(1, on);
                             }
                         }
-                        Divider { }
-                        ToggleRow {
+                        if !AppState.routing-advanced: Divider { }
+                        if !AppState.routing-advanced: ToggleRow {
                             title: "Локальная сеть";
                             hint: "Роутер, принтеры, NAS и другие устройства дома или в офисе.";
                             checked: AppState.lan-direct;
@@ -1559,13 +1922,249 @@ component RoutingPage inherits Rectangle {
                                 Actions.set-direct(2, on);
                             }
                         }
-                        Divider { }
+                        if !AppState.routing-advanced: Divider { }
                         ToggleRow {
                             title: "Вход в публичный Wi-Fi";
                             hint: "Пропускать страницы авторизации Wi-Fi (метро, аэропорты, кафе) мимо VPN.";
                             checked: AppState.bypass-captive-portal;
                             toggled(on) => {
                                 Actions.set-bypass-captive-portal(on);
+                            }
+                        }
+                    }
+                }
+                if AppState.routing-advanced: HorizontalLayout {
+                    padding-left: 6px;
+                    padding-top: 6px;
+                    SectionLabel {
+                        text: "ПРОФИЛЬ";
+                    }
+                }
+                if AppState.routing-advanced: Card {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+                        Flickable {
+                            height: 44px;
+                            content-width: max(self.width, profiles.preferred-width);
+                            profiles := HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                for name[i] in AppState.routing-profiles: Rectangle {
+                                    height: 34px;
+                                    y: 5px;
+                                    width: profile-text.preferred-width + 24px;
+                                    border-radius: 17px;
+                                    background: AppState.routing-profile-index == i ? Theme.tonal : transparent;
+                                    border-width: AppState.routing-profile-index == i ? 0px : 1px;
+                                    border-color: Theme.line.with-alpha(0.6);
+                                    profile-text := Text {
+                                        text: name;
+                                        font-size: Theme.fs-small;
+                                        font-weight: AppState.routing-profile-index == i ? 700 : 500;
+                                        color: AppState.routing-profile-index == i ? Theme.on-tonal : Theme.fg;
+                                        overflow: elide;
+                                    }
+                                    TouchArea {
+                                        clicked => {
+                                            Actions.routing-select-profile(i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button {
+                                text: "Новый профиль";
+                                clicked => {
+                                    Actions.routing-add-profile();
+                                }
+                            }
+                            Button {
+                                text: "Удалить";
+                                enabled: AppState.routing-profiles.length > 1;
+                                danger: true;
+                                clicked => {
+                                    root.delete-profile();
+                                }
+                            }
+                        }
+                        FieldBox {
+                            label: "Название профиля";
+                            placeholder: "Мой профиль";
+                            text <=> AppState.routing-profile-name;
+                            edited => {
+                                Actions.routing-profile-name(self.text);
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Остальной трафик";
+                                font-size: Theme.fs-caption;
+                                font-weight: 600;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                for label[i] in ["Через VPN", "Напрямую", "Блокировать"]: Segment {
+                                    text: label;
+                                    active: AppState.routing-default-action == i;
+                                    clicked => {
+                                        Actions.routing-default-action(i);
+                                    }
+                                }
+                            }
+                        }
+                        ToggleRow {
+                            title: "Правила подписки";
+                            hint: "Сохранять правила подписки после ваших. Выключите, чтобы профиль полностью определял маршрутизацию.";
+                            checked: AppState.routing-keep-panel;
+                            toggled(on) => {
+                                Actions.routing-keep-panel(on);
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Стратегия доменов (domainStrategy)";
+                                font-size: Theme.fs-caption;
+                                font-weight: 600;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                for label[i] in ["Как в подписке", "AsIs"]: Segment {
+                                    text: label;
+                                    active: AppState.routing-domain-strategy == i;
+                                    clicked => {
+                                        Actions.routing-domain-strategy(i);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                for label[i] in ["IPIfNonMatch", "IPOnDemand"]: Segment {
+                                    text: label;
+                                    active: AppState.routing-domain-strategy == i + 2;
+                                    clicked => {
+                                        Actions.routing-domain-strategy(i + 2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if AppState.routing-advanced: HorizontalLayout {
+                    padding-left: 6px;
+                    padding-top: 6px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        SectionLabel {
+                            text: "ПРАВИЛА";
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Добавить правило";
+                            primary: true;
+                            clicked => {
+                                Actions.routing-add-rule();
+                                root.edit-rule(AppState.routing-rules.length - 1);
+                            }
+                        }
+                    }
+                }
+                if AppState.routing-advanced && AppState.routing-rules.length == 0: Text {
+                    text: "Правила читаются сверху вниз. Если ни одно не совпало, работает выбор «Остальной трафик».";
+                    font-size: Theme.fs-caption;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                if AppState.routing-advanced: VerticalLayout {
+                    spacing: 10px;
+                    for rule[i] in AppState.routing-rules: RuleCard {
+                        index: i;
+                        rule: rule;
+                        edit => {
+                            root.edit-rule(i);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-top: 6px;
+                    SectionLabel {
+                        text: "GEO-БАЗЫ И СПИСКИ";
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        Text {
+                            text: AppState.routing-geo-status;
+                            font-size: Theme.fs-caption;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                        Button {
+                            text: AppState.routing-geo-busy ? "Обновление…" : "Обновить базы и списки";
+                            enabled: !AppState.routing-geo-busy;
+                            clicked => {
+                                Actions.routing-update-geo();
+                            }
+                        }
+                        FieldBox {
+                            label: "Поиск по geoip.dat и geosite.dat";
+                            placeholder: "ru, google, geoip:private или IP-адрес";
+                            text <=> root.geo-query;
+                            edited => {
+                                Actions.routing-geo-search(self.text);
+                            }
+                        }
+                        if AppState.routing-geo-search-status != "": Text {
+                            text: AppState.routing-geo-search-status;
+                            font-size: Theme.fs-caption;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                        if AppState.routing-geo-results.length > 0: Text {
+                            text: "Нажатие на результат копирует его значение.";
+                            font-size: Theme.fs-caption;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                        for row in AppState.routing-geo-results: Rectangle {
+                            border-radius: 8px;
+                            background: copy.pressed ? Theme.tonal : Theme.bg;
+                            copy := TouchArea {
+                                clicked => {
+                                    Actions.copy-text(row.value);
+                                }
+                            }
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 2px;
+                                Text {
+                                    text: row.source + ":" + row.tag;
+                                    font-size: Theme.fs-caption;
+                                    font-weight: 600;
+                                    color: Theme.accent;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: row.value;
+                                    font-size: Theme.fs-caption;
+                                    color: Theme.fg;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
                     }
@@ -1613,7 +2212,7 @@ component RoutingPage inherits Rectangle {
                         }
                     }
                 }
-                Card {
+                network-card := Card {
                     VerticalLayout {
                         ChoiceRow {
                             icon: Icons.wifi;
@@ -1777,6 +2376,12 @@ component AppsPage inherits Rectangle {
                 color: Theme.muted;
                 wrap: word-wrap;
             }
+            ToggleRow {
+                title: "Системные и скрытые";
+                hint: "Поиск учитывает и пакеты без значка.";
+                checked: AppState.show-hidden-apps;
+                toggled(on) => { Actions.show-hidden-apps(on); }
+            }
             Rectangle {
                 height: 42px;
                 border-radius: 21px;
@@ -1797,7 +2402,7 @@ component AppsPage inherits Rectangle {
                 }
                 if search.text == "": Text {
                     x: 16px;
-                    text: "Поиск приложения";
+                    text: "Название или пакет приложения";
                     font-size: Theme.fs-body;
                     color: Theme.muted;
                     vertical-alignment: center;
@@ -1815,6 +2420,11 @@ component AppsPage inherits Rectangle {
                     height: 32px;
                 }
             }
+        }
+        if !AppState.apps-loading && AppState.apps.length == 0: Text {
+            text: "Приложения не найдены";
+            horizontal-alignment: center;
+            color: Theme.muted;
         }
         if !AppState.apps-loading: Flickable {
             vertical-stretch: 1;
@@ -1850,6 +2460,12 @@ component AppsPage inherits Rectangle {
                                 height: 36px;
                                 border-radius: 10px;
                                 background: Theme.track;
+                                Image {
+                                    source: Icons.apps;
+                                    width: 20px;
+                                    height: 20px;
+                                    colorize: Theme.muted;
+                                }
                             }
                         }
                         VerticalLayout {
@@ -2335,7 +2951,7 @@ component SettingsPage inherits Rectangle {
                                 }
                             }
                             Text {
-                                text: AppState.ipv6-mode == 0 ? "Только IPv4: не использует IPv6 внутри VPN." : AppState.ipv6-mode == 1 ? "Авто: включает IPv6 в туннеле, только если в текущей сети IPv6 действительно работает." : "Всегда добавлять IPv6-маршруты в туннель.";
+                                text: AppState.ipv6-mode == 0 ? "Только IPv4, как в Happ: приложения сразу идут по IPv4. Подходит почти всем." : AppState.ipv6-mode == 1 ? "IPv6 в туннеле, если он работает в текущей сети. Нужен и серверу: без IPv6 на сервере часть сайтов не откроется." : "IPv6 в туннеле всегда. Только для серверов с IPv6.";
                                 font-size: Theme.fs-caption;
                                 color: Theme.muted;
                                 wrap: word-wrap;
@@ -2429,7 +3045,7 @@ component SettingsPage inherits Rectangle {
                         }
                         ToggleRow {
                             title: "Держать подключение";
-                            hint: !AppState.live-ping ? "Нужен «Живой пинг»: без него DUORAY не узнает, что сервер перестал отвечать." : AppState.reserve-count > 0 ? "Если сервер перестал отвечать, DUORAY проверит серверы резерва (их " + AppState.reserve-count + ") и перейдёт на первый ответивший, начиная с самого быстрого. Не ответил никто — значит, пропал интернет: подключение остаётся." : "Если сервер перестал отвечать, DUORAY проверит другие серверы той же подписки и перейдёт на первый ответивший, начиная с самого быстрого. Не ответил никто — значит, пропал интернет: подключение остаётся. Свой резерв или исключения: откройте сервер (›).";
+                            hint: !AppState.live-ping ? "Включите «Живой пинг», чтобы DUORAY мог заметить сбой." : (AppState.reserve-count > 0 ? "Если сервер перестанет отвечать, DUORAY проверит резерв (" + AppState.reserve-count + "). " : "Если сервер перестанет отвечать, DUORAY проверит другие серверы подписки. ") + "Приоритет у сервера, который уже работал в этой сети. Для Wi-Fi и мобильной сети выбор запоминается отдельно. Если никто не ответит, подключение останется прежним.";
                             checked: AppState.keep-connected;
                             toggled(on) => {
                                 Actions.set-keep-connected(on);
@@ -3535,7 +4151,7 @@ component ServerPage inherits Rectangle {
                     }
                     ToggleRow {
                         title: "В резерве";
-                        hint: "«Держать подключение» переключает только на серверы резерва, на самый быстрый по пингу. В списке — значок с круговыми стрелками.";
+                        hint: "«Держать подключение» выбирает замену из резерва. В списке эти серверы отмечены круговыми стрелками.";
                         checked <=> AppState.edit-reserve;
                         toggled(on) => {
                             Actions.set-server-reserve(on);
@@ -3672,49 +4288,54 @@ component AutoRefreshSheet inherits Rectangle {
                 overflow: elide;
             }
             Text {
-                text: AppState.sub-hours < 0
-                    ? "По умолчанию (" + AppState.sub-panel-hours + " ч) — интервал из подписки. Обновляется автоматически, в том числе в фоне."
-                    : AppState.sub-hours == 0
-                    ? "Автообновление отключено. Серверы обновляются только вручную."
-                    : "Подписка обновляется каждые " + AppState.sub-hours + " ч, в том числе в фоне.";
+                text: AppState.sub-hours == 0 ? "Серверы обновляются только вручную."
+                    : AppState.busy ? "Обновляем подписку…" : AppState.sub-next;
+                font-size: Theme.fs-body;
+                color: Theme.fg;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                ChoiceTile {
+                    text: "Из подписки · " + AppState.sub-panel-hours + " ч";
+                    active: AppState.sub-hours < 0;
+                    clicked => { Actions.set-sub-hours(-1); }
+                }
+                ChoiceTile {
+                    text: "Вручную";
+                    active: AppState.sub-hours == 0;
+                    clicked => { Actions.set-sub-hours(0); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                for h in [1, 3, 6]: ChoiceTile {
+                    text: h + " ч";
+                    active: AppState.sub-hours == h;
+                    clicked => { Actions.set-sub-hours(h); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                for h in [12, 24, 72]: ChoiceTile {
+                    text: h == 72 ? "3 дня" : h + " ч";
+                    active: AppState.sub-hours == h;
+                    clicked => { Actions.set-sub-hours(h); }
+                }
+            }
+            if AppState.sub-hours != 0: Text {
+                text: "Обновляется и в фоне. Если сервер не ответит, повторим через 10 минут. Android может задержать запуск.";
                 font-size: Theme.fs-caption;
                 color: Theme.muted;
                 wrap: word-wrap;
             }
-            VerticalLayout {
-                spacing: 8px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    ChoiceTile {
-                        text: "По умолчанию · " + AppState.sub-panel-hours + " ч";
-                        active: AppState.sub-hours < 0;
-                        clicked => {
-                            Actions.set-sub-hours(-1);
-                        }
-                    }
-                    ChoiceTile {
-                        text: "Выкл.";
-                        active: AppState.sub-hours == 0;
-                        clicked => {
-                            Actions.set-sub-hours(0);
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    for opt in [
-                        { label: "1 ч", hours: 1 },
-                        { label: "6 ч", hours: 6 },
-                        { label: "12 ч", hours: 12 },
-                        { label: "24 ч", hours: 24 },
-                    ]: ChoiceTile {
-                        text: opt.label;
-                        active: AppState.sub-hours == opt.hours;
-                        clicked => {
-                            Actions.set-sub-hours(opt.hours);
-                        }
-                    }
-                }
+            if AppState.sub-hours != 0 && !AppState.exact-alarm-granted: Button {
+                text: "Разрешить точные будильники";
+                clicked => { Actions.open-settings("alarms"); }
+            }
+            if AppState.sub-hours != 0 && !AppState.battery-unrestricted: Button {
+                text: "Разрешить работу в фоне";
+                clicked => { Actions.request-background(); }
             }
         }
     }
@@ -4166,10 +4787,13 @@ export component AppWindow inherits Window {
     in-out property <bool> identity-open;
     in-out property <bool> qr-open;
     in-out property <bool> server-open;
+    in-out property <bool> rule-editor-open;
+    in-out property <int> rule-editor-index: -1;
+    in-out property <bool> confirm-profile-delete;
     // Something Back closes (mirrors the key handler below); at the top level
     // Back belongs to the system, which then plays its predictive animation.
     out property <bool> can-go-back: AppState.consent-open || AppState.report-open || root.qr-open || root.identity-open || root.refresh-open
-        || root.sub-menu || root.adding || root.picking >= 0 || root.confirm-remove || root.server-open || root.apps-open
+        || root.sub-menu || root.adding || root.picking >= 0 || root.confirm-remove || root.confirm-profile-delete || root.rule-editor-open || root.server-open || root.apps-open
         || root.cores-open
         || root.page != 0;
     changed can-go-back => {
@@ -4228,6 +4852,10 @@ export component AppWindow inherits Window {
             root.picking = -1;
         } else if (root.confirm-remove) {
             root.confirm-remove = false;
+        } else if (root.confirm-profile-delete) {
+            root.confirm-profile-delete = false;
+        } else if (root.rule-editor-open) {
+            root.rule-editor-open = false;
         } else if (root.server-open) {
             root.server-open = false;
         } else if (root.cores-open) {
@@ -4265,6 +4893,8 @@ export component AppWindow inherits Window {
     }
     function go-page(p: int) {
         root.server-open = false;
+        root.rule-editor-open = false;
+        root.confirm-profile-delete = false;
         root.apps-open = false;
         root.cores-open = false;
         root.page = p;
@@ -4415,6 +5045,13 @@ export component AppWindow inherits Window {
                 Actions.load-apps();
                 root.apps-open = true;
             }
+            edit-rule(index) => {
+                root.rule-editor-index = index;
+                root.rule-editor-open = true;
+            }
+            delete-profile => {
+                root.confirm-profile-delete = true;
+            }
         }
         if root.page == 2: SettingsPage {
             vertical-stretch: 1;
@@ -4514,6 +5151,16 @@ export component AppWindow inherits Window {
             back => {
                 root.apps-open = false;
             }
+        }
+    }
+    if root.rule-editor-open: RuleEditor {
+        x: root.rail-w + root.safe-area-insets.left;
+        y: root.top;
+        width: parent.width - self.x;
+        height: parent.height - root.top;
+        index: root.rule-editor-index;
+        close => {
+            root.rule-editor-open = false;
         }
     }
     if AppState.toast != "": Rectangle {
@@ -4644,6 +5291,16 @@ export component AppWindow inherits Window {
         }
         close => {
             root.confirm-remove = false;
+        }
+    }
+    if root.confirm-profile-delete: ConfirmSheet {
+        title: "Удалить профиль «" + AppState.routing-profile-name + "»?";
+        action: "Удалить";
+        confirmed => {
+            Actions.routing-remove-profile();
+        }
+        close => {
+            root.confirm-profile-delete = false;
         }
     }
 }

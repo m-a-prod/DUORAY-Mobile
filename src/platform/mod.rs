@@ -58,7 +58,39 @@ pub trait Platform: Send + Sync {
 pub struct AppInfo {
     pub package: String,
     pub label: String,
+    /// Installed package without a launcher activity.
+    #[serde(default)]
+    pub hidden: bool,
     /// A PNG of its icon, when there is one.
     #[serde(default)]
     pub icon: String,
+}
+
+impl AppInfo {
+    /// Search includes packages without launcher entries. Previously selected
+    /// packages stay visible so the user can always undo an exclusion.
+    pub fn matches(&self, filter: &str, show_hidden: bool, selected: bool) -> bool {
+        if filter.is_empty() {
+            return !self.hidden || show_hidden || selected;
+        }
+        self.label.to_lowercase().contains(filter) || self.package.to_lowercase().contains(filter)
+            || (self.package == "com.google.android.projection.gearhead" && "android auto".contains(filter))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_apps_are_searchable_and_selected_ones_stay_visible() {
+    let app = AppInfo {
+        package: "com.google.android.projection.gearhead".into(),
+        label: "Android Авто".into(),
+        icon: String::new(),
+        hidden: true,
+    };
+    assert!(!app.matches("", false, false));
+    assert!(app.matches("", true, false));
+    assert!(app.matches("", false, true));
+    assert!(app.matches("android auto", false, false));
+    assert!(app.matches("gearhead", false, false));
+    assert!(!app.matches("other", true, true));
 }

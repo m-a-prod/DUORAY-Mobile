@@ -193,7 +193,7 @@ impl Platform for Android {
         call(&ACTIVITY, jni_str!("installApk"), Some(path));
     }
 
-    /// The activity lists launchable apps into files/apps.json (icons as
+    /// The activity lists installed packages into files/apps.json (icons as
     /// PNGs next to it), on this thread.
     fn list_apps(&self) -> Vec<AppInfo> {
         if !call(&ACTIVITY, jni_str!("listApps"), None) {
@@ -291,19 +291,25 @@ pub extern "system" fn Java_space_dualizm_duoray_Native_vpnDenied<'a>(mut env: E
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// `Native.networkChanged(kind, ssid)`: kind 0 offline, 1 Wi-Fi, 2 mobile,
-/// 3 other; ssid as Android reports it (quoted), or null.
+/// `Native.networkChanged(kind, ssid, handle, hasIpv6, ipv6Key)`: the
+/// physical network, never the VPN. kind 0 offline, 1 Wi-Fi, 2 mobile,
+/// 3 other; ssid as Android reports it (quoted), or null; the network's
+/// handle (0 offline); whether it has global IPv6, keyed by its prefix.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_space_dualizm_duoray_Native_networkChanged<'a>(
     mut env: EnvUnowned<'a>,
     _class: JClass<'a>,
     kind: jint,
     ssid: JString<'a>,
+    handle: jlong,
+    has_ipv6: jboolean,
+    ipv6_key: JString<'a>,
 ) {
     env.with_env(|env| -> jni::errors::Result<()> {
         let kind = NetKind::from_code(kind);
         let ssid = if ssid.is_null() { None } else { normalize_ssid(&string(env, &ssid)?) };
-        service::on_network(NetworkEnv { kind, ssid: ssid.filter(|_| kind == NetKind::Wifi) });
+        let ipv6_key = if ipv6_key.is_null() { String::new() } else { string(env, &ipv6_key)? };
+        service::on_network(NetworkEnv { kind, ssid: ssid.filter(|_| kind == NetKind::Wifi) }, handle, has_ipv6, ipv6_key);
         Ok(())
     })
     .resolve::<ThrowRuntimeExAndDefault>()
@@ -476,24 +482,17 @@ pub extern "system" fn Java_space_dualizm_duoray_Native_oemAutostart<'a>(
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// `Native.ipv6Enabled()`: asked while a TUN is being opened.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_space_dualizm_duoray_Native_networkIpv6<'a>(
-    mut env: EnvUnowned<'a>,
-    _class: JClass<'a>,
-    has_ipv6: jboolean,
-    net_key: JString<'a>,
-) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let key = if net_key.is_null() { String::new() } else { string(env, &net_key)? };
-        crate::ipv6::set_network(has_ipv6, key);
-        Ok(())
-    })
-    .resolve::<ThrowRuntimeExAndDefault>()
+pub extern "system" fn Java_space_dualizm_duoray_Native_ipv6Enabled(_env: EnvUnowned, _class: JClass) -> jboolean {
+    crate::ipv6::for_new_tun()
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_space_dualizm_duoray_Native_ipv6Enabled(_env: EnvUnowned, _class: JClass) -> jboolean {
-    crate::ipv6::effective_enabled()
+pub extern "system" fn Java_space_dualizm_duoray_Native_privateInTun(_env: EnvUnowned, _class: JClass) -> jboolean {
+    service::host()
+        .and_then(|host| duoray_core::store::Store::load(&host.store()).ok())
+        .is_some_and(|store| duoray_core::routing::route_private_in_tun(&store.settings.routing))
 }
 
 #[unsafe(no_mangle)]

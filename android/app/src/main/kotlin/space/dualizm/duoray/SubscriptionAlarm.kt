@@ -24,6 +24,7 @@ object SubscriptionAlarm {
     fun canScheduleExact(context: Context): Boolean =
         Build.VERSION.SDK_INT < 31 || context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() == true
 
+    @Synchronized
     fun schedule(context: Context, nextAtMs: Long) {
         val app = context.applicationContext
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -47,6 +48,18 @@ object SubscriptionAlarm {
         }
         runCatching { alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi) }
             .onFailure { Log.w("DUORAY", "Unable to arm subscription alarm", it) }
+    }
+
+    /** An alarm is one-shot. Keep a wake-up even if the job is killed,
+     * refused by the scheduler, or the activity opens while it runs. A
+     * completed refresh replaces this fallback with its actual deadline. */
+    @Synchronized
+    fun onAlarm(context: Context) {
+        val due = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_NEXT_AT, 0L)
+        val now = System.currentTimeMillis()
+        if (due <= 0L || due > now) return
+        schedule(context, now + 10 * 60_000L)
+        SubscriptionJob.enqueueNow(context)
     }
 
     fun restore(context: Context) {
@@ -73,7 +86,7 @@ class SubscriptionAlarmReceiver : BroadcastReceiver() {
         val pending = goAsync()
         Thread {
             try {
-                SubscriptionJob.enqueueNow(context.applicationContext)
+                SubscriptionAlarm.onAlarm(context.applicationContext)
             } catch (e: Throwable) {
                 Log.w("DUORAY", "Subscription alarm receiver failed", e)
             } finally {

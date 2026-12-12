@@ -286,22 +286,30 @@ class MainActivity : NativeActivity() {
         if (Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()) installApk(apk) else pendingApk = null
     }
 
-    /** Launchable apps into files/apps.json, icons as PNGs in files/icons. Runs on the caller's thread. */
+    /** Package-level VPN rules include services such as Android Auto. */
     fun listApps() {
         val pm = packageManager
         val dir = File(filesDir, "icons").apply { mkdirs() }
         val apps = JSONArray()
-        val seen = HashSet<String>()
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        for (info in pm.queryIntentActivities(launcher, 0)) {
-            val pkg = info.activityInfo.packageName
-            if (pkg == packageName || !seen.add(pkg)) continue
+        val visible = pm.queryIntentActivities(launcher, 0).associateBy { it.activityInfo.packageName }
+        for (info in pm.getInstalledApplications(0)) {
+            val pkg = info.packageName
+            if (pkg == packageName) continue
+            val activity = visible[pkg]
+            // Resource overlays (icon packs, navigation-bar styles) do not
+            // originate traffic. Keep launchable apps and service packages.
+            if (activity == null && info.flags and android.content.pm.ApplicationInfo.FLAG_HAS_CODE == 0) continue
+            val label = runCatching { (activity?.loadLabel(pm) ?: info.loadLabel(pm)).toString() }.getOrDefault(pkg)
             val icon = File(dir, "$pkg.png")
-            if (!icon.exists()) runCatching { savePng(info.loadIcon(pm), icon) }
+            if (!icon.exists() && (activity != null || info.icon != 0)) {
+                runCatching { savePng(activity?.loadIcon(pm) ?: info.loadIcon(pm), icon) }
+            }
             apps.put(
                 JSONObject()
                     .put("package", pkg)
-                    .put("label", info.loadLabel(pm).toString())
+                    .put("label", label)
+                    .put("hidden", activity == null)
                     .put("icon", if (icon.exists()) icon.absolutePath else ""),
             )
         }

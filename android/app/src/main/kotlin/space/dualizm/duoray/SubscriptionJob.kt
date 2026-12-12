@@ -13,11 +13,14 @@ import android.util.Log
 import java.util.concurrent.atomic.AtomicInteger
 
 class SubscriptionJob : JobService() {
-    private var running: Int? = null
+    private var running: JobParameters? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
+        // Periodic and one-shot jobs check the same subscriptions. A second
+        // start must not invalidate the token of a fetch already in flight.
+        if (running != null) return false
         val token = generation.incrementAndGet()
-        running = token
+        running = params
         Native.subscriptionJobToken(token)
         Thread {
             val success = runCatching {
@@ -25,7 +28,7 @@ class SubscriptionJob : JobService() {
                 Native.refreshSubscriptions(token)
             }.onFailure { Log.w("DUORAY", "Subscription job failed", it) }.getOrDefault(false)
             Handler(Looper.getMainLooper()).post {
-                if (running == token) {
+                if (running === params) {
                     running = null
                     jobFinished(params, !success)
                 }
@@ -35,6 +38,7 @@ class SubscriptionJob : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
+        if (running?.jobId != params.jobId) return false
         running = null
         Native.subscriptionJobToken(generation.incrementAndGet())
         return true
@@ -63,10 +67,12 @@ class SubscriptionJob : JobService() {
          */
         fun enqueueNow(context: Context) {
             val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
+            if (scheduler.getPendingJob(ID_NOW) != null) return
             val component = ComponentName(context, SubscriptionJob::class.java)
             if (Build.VERSION.SDK_INT >= 31) {
                 val expedited = runCatching {
                     JobInfo.Builder(ID_NOW, component)
+                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                         .setExpedited(true)
                         .setBackoffCriteria(5 * 60_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
                         .build()
@@ -76,6 +82,7 @@ class SubscriptionJob : JobService() {
                 }
             }
             val fallback = JobInfo.Builder(ID_NOW, component)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                 .setBackoffCriteria(5 * 60_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
                 .build()
             runCatching { scheduler.schedule(fallback) }
