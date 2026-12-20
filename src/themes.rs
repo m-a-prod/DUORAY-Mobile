@@ -80,6 +80,10 @@ pub fn id_at(index: usize) -> &'static str {
     THEMES.get(index).map_or("dark", |t| t.0)
 }
 
+pub fn name_of(id: &str) -> &'static str {
+    THEMES[index_of(id)].1
+}
+
 /// Paints the window with theme `id` at `text_scale` percent.
 pub fn apply(ui: &AppWindow, id: &str, text_scale: u32) {
     let t = ui.global::<Theme>();

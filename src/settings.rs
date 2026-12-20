@@ -9,6 +9,21 @@ use serde::{Deserialize, Serialize};
 use crate::ipv6::Ipv6Mode;
 use crate::netpolicy::NetworkPolicy;
 
+/// One range for IPv4 and IPv6, including the IPv6 minimum link MTU.
+pub const DEFAULT_MTU: u16 = 1500;
+const MTU_RANGE: std::ops::RangeInclusive<u16> = 1280..=1500;
+
+pub fn parse_mtu(text: &str) -> Option<u16> {
+    // Every valid MTU here has four digits. Reject signs and extra zeros.
+    (text.len() == 4).then(|| text.parse::<u16>().ok()).flatten().filter(|n| MTU_RANGE.contains(n))
+}
+
+fn read_mtu<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    // A bad value must not reset unrelated settings such as the kill switch.
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| MTU_RANGE.contains(n)).unwrap_or(DEFAULT_MTU))
+}
+
 /// Provider-declared compatible Xray-core version bounds (`mxray-min/max-core-version`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -43,6 +58,8 @@ pub struct MobileSettings {
     /// through servers that have none sites broke; everyone starts from Off.
     #[serde(rename = "ipv6_mode")]
     pub ipv6: Ipv6Mode,
+    #[serde(deserialize_with = "read_mtu")]
+    pub mtu: u16,
     pub sort_by_ping: bool,
     pub policy: NetworkPolicy,
     pub network_history: crate::netpolicy::NetworkHistory,
@@ -202,6 +219,7 @@ impl Default for MobileSettings {
             health_watchdog: true,
             xray_ram_limit_mb: 0,
             ipv6: Ipv6Mode::Off,
+            mtu: DEFAULT_MTU,
             sort_by_ping: false,
             live_ping: true,
             kill_switch: false,
@@ -309,11 +327,30 @@ mod tests {
         let mut s = MobileSettings::default();
         s.apps = AppRules { mode: AppMode::Only, only: vec!["org.telegram.messenger".into()], ..Default::default() };
         s.sort_by_ping = true;
+        s.mtu = 1380;
         s.policy.enabled = true;
         s.policy.set_ssid("Home", "k".into());
         s.save(&path).unwrap();
         assert_eq!(MobileSettings::load(&path), s);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mtu_defaults_and_invalid_values_preserve_other_settings() {
+        assert_eq!(serde_json::from_str::<MobileSettings>("{}").unwrap().mtu, 1500);
+        for value in ["1279", "1501", "65536", "-1", "null", "\"bad\"", "1280.5"] {
+            let settings: MobileSettings = serde_json::from_str(&format!(r#"{{"mtu":{value},"kill_switch":true}}"#)).unwrap();
+            assert!(settings.kill_switch);
+            assert_eq!(settings.mtu, DEFAULT_MTU);
+        }
+        for mtu in [1280, 1420, 1500] {
+            assert_eq!(parse_mtu(&mtu.to_string()), Some(mtu));
+            let settings: MobileSettings = serde_json::from_value(serde_json::json!({"mtu":mtu})).unwrap();
+            assert_eq!(settings.mtu, mtu);
+        }
+        for invalid in ["", "142", "1279", "1501", "01420", "+1420", "1.42", " 1500 "] {
+            assert_eq!(parse_mtu(invalid), None);
+        }
     }
 
     #[test]

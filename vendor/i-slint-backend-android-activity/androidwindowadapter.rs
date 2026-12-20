@@ -26,6 +26,60 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+// DUORAY: Huawei/Honor use a SurfaceView so the system can draw the floating
+// window controls. InputQueue still reports positions relative to the window.
+#[derive(Clone, Copy, PartialEq)]
+struct SurfaceFrame {
+    gaps: PhysicalEdges,
+    width: i32,
+    height: i32,
+    caption: i32,
+}
+
+impl SurfaceFrame {
+    fn overlaps(self, insets: PhysicalEdges) -> PhysicalEdges {
+        PhysicalEdges::new(
+            (insets.top - self.gaps.top).max(0),
+            (insets.bottom - self.gaps.bottom).max(0),
+            (insets.left - self.gaps.left).max(0),
+            (insets.right - self.gaps.right).max(0),
+        )
+    }
+
+    fn in_decor(self, x: f32, y: f32) -> bool {
+        x < self.gaps.left as f32 || y < self.gaps.top.max(self.caption) as f32
+            || x >= (self.gaps.left + self.width) as f32
+            || y >= (self.gaps.top + self.height) as f32
+    }
+}
+
+// The initial layout can precede Slint's event loop. Keep it for InitWindow.
+static SURFACE_FRAME: Mutex<Option<SurfaceFrame>> = Mutex::new(None);
+
+fn surface_frame() -> Option<SurfaceFrame> {
+    *SURFACE_FRAME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_space_dualizm_duoray_Native_surfaceFrame(
+    _env: jni::EnvUnowned, _class: jni::objects::JClass,
+    left: i32, top: i32, width: i32, height: i32, right_gap: i32, bottom_gap: i32, caption: i32,
+) {
+    let frame = SurfaceFrame {
+        gaps: PhysicalEdges::new(top, bottom_gap, left, right_gap),
+        width, height, caption,
+    };
+    if SURFACE_FRAME.lock().unwrap_or_else(|e| e.into_inner()).replace(frame) == Some(frame) {
+        return;
+    }
+    // The caption can move without a change in the surface's dimensions.
+    let _ = i_slint_core::api::invoke_from_event_loop(|| {
+        if let Some(window) = CURRENT_WINDOW.with_borrow(|w| w.upgrade()) {
+            let _ = window.resize();
+        }
+    });
+}
+
 struct LongPressDetection {
     _timer: Timer,
     position: LogicalPosition,
@@ -49,6 +103,7 @@ pub struct AndroidWindowAdapter {
 
     long_press: RefCell<Option<LongPressDetection>>,
     last_pressed_state: Cell<ButtonState>,
+    decor_gesture: Cell<bool>,
 }
 
 impl WindowAdapter for AndroidWindowAdapter {
@@ -168,7 +223,8 @@ impl i_slint_core::window::WindowAdapterInternal for AndroidWindowAdapter {
         if self.fullscreen.get() {
             Default::default()
         } else {
-            self.java_helper.get_safe_area().unwrap_or_else(|e| print_jni_error(&self.app, e))
+            let safe = self.java_helper.get_safe_area().unwrap_or_else(|e| print_jni_error(&self.app, e));
+            surface_frame().map_or(safe, |frame| frame.overlaps(safe))
         }
     }
 }
@@ -194,6 +250,7 @@ impl AndroidWindowAdapter {
             show_cursor_handles: Cell::new(false),
             long_press: RefCell::default(),
             last_pressed_state: Cell::new(ButtonState(0)),
+            decor_gesture: Cell::new(false),
         })
     }
 
@@ -277,6 +334,7 @@ impl AndroidWindowAdapter {
     }
 
     fn process_inputs(&self) -> Result<(), PlatformError> {
+        let frame = surface_frame();
         let mut iter =
             self.app.input_events_iter().map_err(|e| PlatformError::Other(e.to_string()))?;
         loop {
@@ -294,7 +352,25 @@ impl AndroidWindowAdapter {
                     None => InputStatus::Unhandled,
                 },
                 InputEvent::MotionEvent(motion_event) => {
-                    let offset = self.offset.get();
+                    let mut offset = self.offset.get();
+                    if let Some(frame) = frame {
+                        // Keep ownership from DOWN through UP/CANCEL even when a
+                        // drag crosses the caption or a second finger goes down.
+                        let action = motion_event.action();
+                        if matches!(action, MotionAction::Down) {
+                            self.decor_gesture.set(motion_event.pointers().next()
+                                .is_some_and(|p| frame.in_decor(p.x(), p.y())));
+                        }
+                        if self.decor_gesture.get() {
+                            if matches!(action, MotionAction::Up | MotionAction::Cancel) {
+                                self.decor_gesture.set(false);
+                            }
+                            return InputStatus::Unhandled;
+                        }
+                        // Only input moves. Skia draws at (0, 0) in its own surface.
+                        offset.x += frame.gaps.left;
+                        offset.y += frame.gaps.top;
+                    }
                     let scale = self.window.scale_factor();
                     let touch_pos = |p: &android_activity::input::Pointer<'_>| {
                         i_slint_core::lengths::logical_point_from_api(pointer_logical_position(
@@ -540,6 +616,18 @@ impl AndroidWindowAdapter {
         safe_area: PhysicalEdges,
         keyboard: PhysicalEdges,
     ) {
+        // DUORAY: the framework reports window coordinates, while the
+        // keyboard and safe area seen by Slint are local to the SurfaceView.
+        let (window_origin, window_size, safe_area, keyboard) = if let Some(frame) = surface_frame() {
+            (
+                PhysicalPosition::default(),
+                PhysicalSize::new(frame.width as u32, frame.height as u32),
+                frame.overlaps(safe_area),
+                frame.overlaps(keyboard),
+            )
+        } else {
+            (window_origin, window_size, safe_area, keyboard)
+        };
         let scale_factor = self.window.scale_factor();
         WindowInner::from_pub(&self.window)
             .set_window_item_safe_area(safe_area.to_logical(scale_factor));

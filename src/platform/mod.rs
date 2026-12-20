@@ -74,7 +74,8 @@ impl AppInfo {
             return !self.hidden || show_hidden || selected;
         }
         self.label.to_lowercase().contains(filter) || self.package.to_lowercase().contains(filter)
-            || (self.package == "com.google.android.projection.gearhead" && "android auto".contains(filter))
+            || (self.package == "com.google.android.projection.gearhead"
+                && ["android auto", "android авто", "андроид авто", "androidauto", "андроидавто"].iter().any(|name| name.contains(filter)))
     }
 }
 
@@ -83,7 +84,7 @@ impl AppInfo {
 fn hidden_apps_are_searchable_and_selected_ones_stay_visible() {
     let app = AppInfo {
         package: "com.google.android.projection.gearhead".into(),
-        label: "Android Авто".into(),
+        label: "Android Auto".into(),
         icon: String::new(),
         hidden: true,
     };
@@ -91,6 +92,9 @@ fn hidden_apps_are_searchable_and_selected_ones_stay_visible() {
     assert!(app.matches("", true, false));
     assert!(app.matches("", false, true));
     assert!(app.matches("android auto", false, false));
+    assert!(app.matches("android авто", false, false));
+    assert!(app.matches("андроид авто", false, false));
+    assert!(app.matches("андроидавто", false, false));
     assert!(app.matches("gearhead", false, false));
     assert!(!app.matches("other", true, true));
 }

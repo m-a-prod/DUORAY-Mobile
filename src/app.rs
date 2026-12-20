@@ -29,6 +29,7 @@ pub(crate) mod subscriptions;
 pub use subscriptions::background_refresh;
 mod cores;
 mod routing;
+mod settings_search;
 mod support;
 
 type PingResult = Result<Duration, String>;
@@ -370,6 +371,7 @@ pub fn run(setup: impl FnOnce(&AppWindow)) -> Result<(), slint::PlatformError> {
 fn wire(ui: &AppWindow) {
     let a = ui.global::<Actions>();
     routing::wire(&a);
+    settings_search::wire(&a);
     a.on_select_sub(|i| with_app(|app| app.select_sub(i)));
     a.on_select_server(|row| with_app(|app| app.select_server(row as usize)));
     a.on_remove_server(|row| with_app(|app| app.remove_server(row as usize)));
@@ -696,6 +698,24 @@ fn wire(ui: &AppWindow) {
             service::rebuild_tun("IPv6 setting");
         }
     }));
+    a.on_valid_mtu(|text| crate::settings::parse_mtu(&text).is_some());
+    a.on_set_mtu(|text| with_app(|app| {
+        let Some(mtu) = crate::settings::parse_mtu(&text) else { return };
+        let previous = app.settings.mtu;
+        if mtu == previous {
+            return;
+        }
+        app.settings.mtu = mtu;
+        if let Err(e) = app.settings.save(&app.host.settings()) {
+            app.settings.mtu = previous;
+            app.toast(format!("Не удалось сохранить MTU. {e:#}"));
+            return;
+        }
+        app.render_settings();
+        if app.settings.tunnel.vpn() {
+            service::rebuild_tun("MTU");
+        }
+    }));
     a.on_set_follow_core_requirements(|on| with_app(|app| {
         app.settings.follow_core_requirements = on;
         app.save_settings();
@@ -915,6 +935,7 @@ impl App {
         let st = ui.global::<AppState>();
         st.set_show_server_type(s.show_server_type);
         st.set_themes(themes::swatches(&s.theme));
+        st.set_theme_name(themes::name_of(&s.theme).into());
         st.set_text_scale(s.text_scale.clamp(80, 150) as i32);
         self.render_settings();
     }
@@ -1208,6 +1229,7 @@ impl App {
         st.set_health_watchdog(self.settings.health_watchdog);
         st.set_xray_ram_limit(self.settings.xray_ram_limit_mb as i32);
         st.set_ipv6_mode(self.settings.ipv6.code());
+        st.set_mtu(self.settings.mtu.to_string().into());
         st.set_follow_core_requirements(self.settings.follow_core_requirements);
         let share = &self.settings.share;
         st.set_tunnel_mode(self.settings.tunnel.code());

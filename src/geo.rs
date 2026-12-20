@@ -168,6 +168,12 @@ pub fn search(assets: &Path, query: &str) -> Result<Vec<Match>> {
     Ok(share_limit(found, SEARCH_LIMIT))
 }
 
+pub fn ip_tags(assets: &Path) -> std::collections::HashSet<String> {
+    cached_read(&assets.join("geoip.dat"))
+        .map(|data| duoray_core::routing::dat_tags(&data))
+        .unwrap_or_default()
+}
+
 /// A search per keystroke must not reread several megabytes when the file is unchanged.
 fn cached_read(path: &Path) -> std::io::Result<Arc<Vec<u8>>> {
     type Files = std::collections::HashMap<PathBuf, (SystemTime, Arc<Vec<u8>>)>;
@@ -235,7 +241,7 @@ mod tests {
             settings.simple.whitelist_direct = enabled;
             let mut config = serde_json::json!({"inbounds":[{}],"outbounds":[{"tag":"proxy","protocol":"vless"}]});
             routing::apply(&mut config, &settings, &geo);
-            let config = crate::service::mobile_config(config);
+            let config = crate::service::mobile_config(config, crate::settings::DEFAULT_MTU);
             let direct = config["routing"]["rules"].as_array().unwrap().iter().any(|r| {
                 r["outboundTag"] == routing::DIRECT_TAG && r["ip"].as_array().is_some_and(|ips| ips.iter().any(|ip| ip == "192.0.2.0/24"))
             });

@@ -29,9 +29,6 @@ use crate::servers;
 use crate::settings::{AppRules, MobileSettings};
 use crate::tunnel::{self, Xray};
 
-/// MTU of the TUN, on both sides: the platform's interface and xray's stack.
-pub const TUN_MTU: u32 = 1500;
-
 /// What the platform hands over instead of a TUN in «Прокси»: the service
 /// runs, xray only listens on its proxy ports.
 pub const NO_TUN: RawFd = -2;
@@ -129,6 +126,8 @@ pub enum Status {
 /// outside its own VPN) and its API.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
+    /// MTU written to xray.json when preparing this connection.
+    mtu: u16,
     pub socks: SocketAddr,
     pub user: String,
     pub pass: String,
@@ -173,6 +172,8 @@ struct Service {
     server: Option<String>,
     net: NetworkEnv,
     tun: Option<RawFd>,
+    /// Actual MTU of this descriptor, including while a replacement is pending.
+    tun_mtu: u16,
     xray: Option<Xray>,
     /// The attempt and TUN the running xray was launched for.
     launched: Option<(u64, RawFd)>,
@@ -672,7 +673,7 @@ static LAUNCHING: Mutex<()> = Mutex::new(());
 /// old xray waits for it to let go of the TUN.
 fn launch(attempt: u64) {
     let _one = LAUNCHING.lock().unwrap_or_else(|e| e.into_inner());
-    let (old, host, tun) = {
+    let (old, host, tun, mtu, update_mtu) = {
         let mut s = lock();
         if s.attempt != attempt {
             return;
@@ -682,7 +683,8 @@ fn launch(attempt: u64) {
             return;
         }
         s.launched = None;
-        (s.xray.take(), s.host.clone(), s.tun)
+        let update_mtu = s.link.as_ref().is_none_or(|link| link.mtu != s.tun_mtu);
+        (s.xray.take(), s.host.clone(), s.tun, s.tun_mtu, update_mtu)
     };
     if let Some(old) = old {
         old.stop_wait(Duration::from_millis(1500));
@@ -693,7 +695,11 @@ fn launch(attempt: u64) {
         NO_TUN => tunnel::spawn(&host.paths(), None, on_exit).map(Some),
         // The desktop preview has no TUN: it only pretends to connect.
         fd if fd < 0 => Ok(None),
-        fd => tunnel::spawn(&host.paths(), Some(fd), on_exit).map(Some),
+        fd => {
+            let paths = host.paths();
+            let ready = if update_mtu { sync_mtu(&paths.config, mtu) } else { Ok(()) };
+            ready.and_then(|()| tunnel::spawn(&paths, Some(fd), on_exit)).map(Some)
+        }
     };
     let mut s = lock();
     if s.attempt != attempt {
@@ -709,6 +715,9 @@ fn launch(attempt: u64) {
                 stray.stop();
             }
             s.launched = Some((attempt, fd));
+            if fd >= 0 && let Some(link) = &mut s.link {
+                link.mtu = mtu;
+            }
             s.status = Status::On;
             s.notify();
         }
@@ -752,7 +761,7 @@ fn on_xray_exit(attempt: u64, exit: tunnel::Exit) {
             // The proxy's port, taken by another app (another xray client).
             Some(line) if let Some(port) = busy_port(line) => {
                 message = format!(
-                    "Порт {port} занят другим приложением, скорее всего другим VPN-клиентом с прокси. Выключите его прокси или смените порт: Настройки → Режим работы → Порт."
+                    "Порт {port} занят другим приложением. Отключите в нём прокси или выберите другой порт в разделе «Настройки → Подключение → Порт»."
                 );
             }
             Some(line) => {
@@ -806,7 +815,7 @@ fn kill_strays(s: &Service) {
 
 /// The platform opened the TUN. Returns false when there is nothing to run
 /// on it (an always-on VPN started before any connection was made).
-pub fn on_tun_up(fd: RawFd) -> bool {
+pub fn on_tun_up(fd: RawFd, mtu: u16) -> bool {
     let attempt = {
         let mut s = lock();
         let Some(host) = s.host.clone() else { return false };
@@ -827,8 +836,13 @@ pub fn on_tun_up(fd: RawFd) -> bool {
                     s.server = Some(key);
                 }
                 Some(Ok(None)) => return false,
-                // The config of the last run, if there is one.
-                _ if host.paths().config.exists() => {}
+                Some(Err(e)) if e.is::<crate::route_ip::InvalidRule>() => {
+                    s.status = Status::Failed(e.to_string());
+                    s.notify();
+                    return false;
+                }
+                // A previous app version may have cached invalid IP rules.
+                _ if valid_cached_config(&host) => {}
                 _ => return false,
             }
         }
@@ -840,6 +854,7 @@ pub fn on_tun_up(fd: RawFd) -> bool {
         }
         crate::diag::log(if s.tun.is_some() { "tun up: replaced" } else { "tun up" });
         s.tun = Some(fd);
+        s.tun_mtu = mtu;
         if !s.active() {
             // Started by the system (always-on VPN): run the last config.
             s.attempt += 1;
@@ -1096,6 +1111,35 @@ fn reserve_ipv6_rebuild(last: &mut Option<Instant>, now: Instant) -> Duration {
     wait
 }
 
+fn valid_cached_config(host: &Host) -> bool {
+    let paths = host.paths();
+    let Ok(data) = std::fs::read(paths.config) else { return false };
+    let Ok(config) = serde_json::from_slice::<Value>(&data) else { return false };
+    crate::route_ip::config(&config, Some(&crate::geo::ip_tags(&paths.assets))).is_ok()
+}
+
+// A TUN rebuild can overlap preparation of a server switch.
+static CONFIG_IO: Mutex<()> = Mutex::new(());
+
+fn save_config(path: &Path, config: &Value) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(config)?)?;
+    std::fs::rename(tmp, path).context("xray.json")
+}
+
+/// A TUN rebuild normally reuses xray.json. Update just the MTU, keeping
+/// the same SOCKS credentials, port and API socket without another DNS lookup.
+fn sync_mtu(path: &Path, mtu: u16) -> Result<()> {
+    let _guard = CONFIG_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let tun = config["inbounds"].as_array_mut()
+        .and_then(|inbounds| inbounds.iter_mut().find(|i| i["protocol"] == "tun"))
+        .context("В конфигурации Xray нет TUN")?;
+    let settings = tun["settings"].as_object_mut().context("В конфигурации Xray нет настроек TUN")?;
+    settings.insert("MTU".into(), json!(mtu));
+    save_config(path, &config)
+}
+
 fn write_config(host: &Host, key: &str) -> Result<Option<(String, Link)>> {
     let mut store = Store::load(&host.store()).context("store.json")?;
     // Ignore desktop game bypasses on Android without changing saved profiles.
@@ -1104,15 +1148,19 @@ fn write_config(host: &Host, key: &str) -> Result<Option<(String, Link)>> {
         return Ok(None);
     };
     let geo = GeoData::load(Some(&host.geo_assets()), Some(&host.geo().lists()));
+    crate::route_ip::profile(&store.settings.routing, &geo.geoip)?;
     let routing = runtime::Routing { settings: &store.settings.routing, geo: &geo };
     let rt = runtime::build(server, "", Some(routing))?;
     for warning in &rt.warnings {
         log::warn!("routing: {warning}");
     }
-    let mut config = mobile_config(rt.config);
     let mobile = MobileSettings::load(&host.settings());
+    let mut config = mobile_config(rt.config, mobile.mtu);
     crate::share::add_inbounds(&mut config, &mobile.share, mobile.tunnel);
     let run = host.run_dir();
+    let socket = run.join(format!("api-{:08x}.sock", fastrand::u32(..)));
+    add_api_socket(&mut config, &socket);
+    crate::route_ip::config(&config, Some(&geo.geoip))?;
     std::fs::create_dir_all(&run)?;
     // A new name each time: the xray being replaced removes its own socket
     // when it stops, which must not be the new one's. Old ones go now.
@@ -1124,12 +1172,11 @@ fn write_config(host: &Host, key: &str) -> Result<Option<(String, Link)>> {
             }
         }
     }
-    let socket = run.join(format!("api-{:08x}.sock", fastrand::u32(..)));
-    add_api_socket(&mut config, &socket);
     let api = format!("unix://{}", socket.display());
-    let link = Link { socks: rt.socks, user: rt.user, pass: rt.pass, api, balancer: balancer::main_balancer(&config) };
+    let link = Link { mtu: mobile.mtu, socks: rt.socks, user: rt.user, pass: rt.pass, api, balancer: balancer::main_balancer(&config) };
     let paths = host.paths();
-    std::fs::write(&paths.config, serde_json::to_vec_pretty(&config)?).context("xray.json")?;
+    let _guard = CONFIG_IO.lock().unwrap_or_else(|e| e.into_inner());
+    save_config(&paths.config, &config)?;
     Ok(Some((servers::key_of(sub, server), link)))
 }
 
@@ -1193,7 +1240,7 @@ pub fn strip_interface(config: &mut Value) {
 /// The desktop runtime config made for the phone: xray reads packets from
 /// the TUN itself, tagged like the panel's own inbound so its rules apply;
 /// the runtime's password SOCKS inbound stays for the app's own requests.
-pub fn mobile_config(mut config: Value) -> Value {
+pub fn mobile_config(mut config: Value, mtu: u16) -> Value {
     let mut app = config["inbounds"][0].clone();
     let sniffing = app
         .get("sniffing")
@@ -1204,7 +1251,7 @@ pub fn mobile_config(mut config: Value) -> Value {
         "tag": "socks",
         "port": 0,
         "protocol": "tun",
-        "settings": { "name": "tun0", "MTU": TUN_MTU },
+        "settings": { "name": "tun0", "MTU": mtu },
         "sniffing": sniffing
     }, app]);
     // DNS from the phone goes through the tunnel as plain UDP, like any
@@ -1238,6 +1285,51 @@ pub fn mobile_config(mut config: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_ip_rules_never_replace_a_working_config() {
+        let host = Host {
+            data: std::env::temp_dir().join(format!("duoray-routes-{}", fastrand::u64(..))),
+            xray: "xray".into(),
+            assets: "missing".into(),
+            device_id: String::new(),
+            os: "Android",
+            os_version: String::new(),
+            model: String::new(),
+        };
+        let mut store = Store::default();
+        store.add_links("vless://id@192.0.2.1:443#Test").unwrap();
+        let sub = &mut store.subscriptions[0];
+        let key = servers::key_of(sub, &sub.servers[0]);
+        sub.servers[0].source = duoray_core::server::Source::Json(json!({
+            "outbounds": [{"tag":"proxy", "protocol":"vless", "settings":{"address":"192.0.2.1","port":443}}],
+            "routing": {"rules":[{"ip":["192.0.2.0/33"],"port":"443","outboundTag":"proxy"}]}
+        }));
+        store.settings.routing.advanced = true;
+        store.settings.routing.profiles[0].keep_panel_rules = false;
+        store.save(&host.store()).unwrap();
+        assert!(write_config(&host, &key).unwrap().is_some());
+        let path = host.paths().config;
+        let before = std::fs::read(&path).unwrap();
+        assert!(valid_cached_config(&host));
+
+        store.settings.routing.profiles[0].keep_panel_rules = true;
+        store.save(&host.store()).unwrap();
+        let err = write_config(&host, &key).unwrap_err();
+        assert!(err.is::<crate::route_ip::InvalidRule>());
+        assert!(err.to_string().contains("CIDR"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        store.settings.routing.profiles[0].rules.push(routing::RouteRule {
+            ips: "192.168.".into(), ports: "80".into(), ..Default::default()
+        });
+        store.save(&host.store()).unwrap();
+        assert!(write_config(&host, &key).unwrap_err().to_string().contains("Маршрутизация"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::write(&path, br#"{"routing":{"rules":[{"ip":["192.168."]}]}}"#).unwrap();
+        assert!(!valid_cached_config(&host));
+        std::fs::remove_dir_all(&host.data).unwrap();
+    }
 
     #[test]
     fn burst_keeps_only_latest_handover_and_absorbs_probes() {
@@ -1312,13 +1404,32 @@ mod tests {
                 {"inboundTag": ["socks"], "balancerTag": "pool"},
                 {"outboundTag": "direct"}
             ]}
-        }));
+        }), crate::settings::DEFAULT_MTU);
         let rules = &c["routing"]["rules"];
         assert_eq!(rules[0]["inboundTag"], json!(["socks"]));
         assert_eq!(rules[1]["inboundTag"], json!(["dns-internal"]));
         assert_eq!(rules[2]["inboundTag"], json!(["socks", APP_INBOUND]));
         assert_eq!(rules[2]["balancerTag"], "pool");
         assert!(rules[3].get("inboundTag").is_none());
+    }
+
+    #[test]
+    fn mtu_rebuild_preserves_the_active_connection_config() {
+        let path = std::env::temp_dir().join(format!("duoray-mtu-{}.json", fastrand::u64(..)));
+        let mut config = json!({
+            "inbounds": [
+                {"protocol":"socks", "settings":{"accounts":[{"user":"u", "pass":"p"}]}},
+                {"protocol":"tun", "settings":{"name":"tun0", "MTU":1500}}
+            ],
+            "routing":{"rules":[{"network":"tcp", "outboundTag":"proxy"}]}
+        });
+        save_config(&path, &config).unwrap();
+        for mtu in [1280, 1420, 1500] {
+            sync_mtu(&path, mtu).unwrap();
+            config["inbounds"][1]["settings"]["MTU"] = json!(mtu);
+            assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(), config);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1334,14 +1445,14 @@ mod tests {
                 { "tag": "block", "protocol": "blackhole" }
             ]
         });
-        let c = mobile_config(config);
+        let c = mobile_config(config, 1380);
         let inbounds = c["inbounds"].as_array().unwrap();
         assert_eq!(inbounds.len(), 2);
         assert_eq!(inbounds[1]["tag"], APP_INBOUND);
         assert_eq!(inbounds[1]["port"], 4242);
         assert_eq!(inbounds[0]["protocol"], "tun");
         assert_eq!(inbounds[0]["tag"], "socks");
-        assert_eq!(inbounds[0]["settings"]["MTU"], TUN_MTU);
+        assert_eq!(inbounds[0]["settings"]["MTU"], 1380);
         assert_eq!(inbounds[0]["sniffing"]["destOverride"], json!(["tls"]));
         assert_eq!(c["outbounds"][0]["streamSettings"]["sockopt"], json!({ "mark": 1 }));
         assert_eq!(c["outbounds"][1]["streamSettings"]["sockopt"], json!({}));

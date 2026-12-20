@@ -27,6 +27,7 @@ import java.net.InetAddress
  */
 class DuorayVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
+    private var activeMtu = 0
 
     // «Прокси» (no TUN) handed to Rust and running.
     private var proxyUp = false
@@ -63,7 +64,7 @@ class DuorayVpnService : VpnService() {
             // xray only listens on its proxy ports: no TUN, no VPN.
             if (proxyUp) return START_STICKY
             proxyUp = true
-            if (!Native.tunUp(this, NO_TUN)) {
+            if (!Native.tunUp(this, NO_TUN, 0)) {
                 shutdown()
                 return START_NOT_STICKY
             }
@@ -78,7 +79,7 @@ class DuorayVpnService : VpnService() {
             return START_NOT_STICKY
         }
         tun = fd
-        if (!Native.tunUp(this, fd.fd)) {
+        if (!Native.tunUp(this, fd.fd, activeMtu)) {
             shutdown()
             return START_NOT_STICKY
         }
@@ -100,9 +101,10 @@ class DuorayVpnService : VpnService() {
 
     private fun establish(): ParcelFileDescriptor? = runCatching {
         val exclude = excludeLan()
+        val mtu = Native.tunMtu()
         val builder = Builder()
             .setSession(getString(R.string.app_name))
-            .setMtu(MTU)
+            .setMtu(mtu)
             .addAddress(ADDRESS, 30)
             .addDnsServer(DNS)
         for ((address, prefix) in routes(exclude)) builder.addRoute(address, prefix)
@@ -117,7 +119,7 @@ class DuorayVpnService : VpnService() {
         }
         applyAppRules(builder)
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
-        builder.establish()
+        builder.establish()?.also { activeMtu = mtu }
     }.getOrNull()
 
     /**
@@ -165,7 +167,7 @@ class DuorayVpnService : VpnService() {
             val old = tun ?: return@post
             val fresh = establish() ?: return@post
             tun = fresh
-            Native.tunUp(this, fresh.fd)
+            Native.tunUp(this, fresh.fd, activeMtu)
             // A start already under way may still be handing the old one to
             // xray: closed a little later, not under its feet.
             Handler(Looper.getMainLooper()).postDelayed({ old.close() }, 3000)
@@ -309,8 +311,6 @@ class DuorayVpnService : VpnService() {
         private const val CHANNEL_QUIET = "vpn_quiet"
         private const val NOTIFICATION_ID = 1
 
-        // Must match TUN_MTU in src/service.rs.
-        private const val MTU = 1500
         private const val ADDRESS = "172.19.0.1"
         private const val ADDRESS_V6 = "fdfe:dcba:9876::1"
 

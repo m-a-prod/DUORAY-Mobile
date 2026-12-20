@@ -121,7 +121,11 @@ object Widgets {
 
     private class Favorite(val key: String, val name: String, val flag: String)
 
-    /** One palette of the app's theme (src/themes.rs, widget_colors). */
+    /**
+     * One palette of the app's theme (src/themes.rs, widget_colors). The
+     * RemoteViews roots opt out of Force Dark so launchers don't invert
+     * text and icons independently of the already themed backgrounds.
+     */
     private class Palette(private val json: JSONObject?, dark: Boolean) {
         private fun color(name: String, fallback: Long): Int =
             json?.optString(name)?.takeIf { it.startsWith("#") }?.let { runCatching { Color.parseColor(it) }.getOrNull() } ?: fallback.toInt()

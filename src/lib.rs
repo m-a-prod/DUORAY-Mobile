@@ -15,6 +15,7 @@ mod netpolicy;
 mod ping;
 mod platform;
 mod qr;
+mod route_ip;
 mod servers;
 mod service;
 mod settings;

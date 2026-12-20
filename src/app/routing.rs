@@ -51,7 +51,7 @@ fn rule_row(rule: &RouteRule) -> RuleRow {
         enabled: rule.enabled,
         action: Action::ALL.iter().position(|action| *action == rule.action).unwrap_or_default() as i32,
         action_title: rule.action.title().into(),
-        summary: if summary.is_empty() { "Весь трафик".into() } else { summary.join(" · ").into() },
+        summary: if summary.is_empty() { "Нет условий, правило не применяется".into() } else { summary.join(" · ").into() },
         domains: rule.domains.as_str().into(),
         ips: rule.ips.as_str().into(),
         ports: rule.ports.as_str().into(),
@@ -116,7 +116,23 @@ impl App {
     }
 }
 
+/// Mirror Slint's TextInput display without writing the composition back
+/// into the input. The cursor is a UTF-8 byte offset, including for IDNs.
+fn visible_text(text: &str, preedit: &str, cursor: i32) -> String {
+    let offset = text.floor_char_boundary(cursor.max(0) as usize);
+    [&text[..offset], preedit, &text[offset..]].concat()
+}
+
 pub(super) fn wire(actions: &Actions) {
+    actions.on_composed_text(|text, preedit, cursor| visible_text(&text, &preedit, cursor).into());
+    actions.on_routing_ip_error(|text| {
+        let tags = if text.contains("geoip:") || text.contains("geoip.dat:") {
+            service::host().map(|host| crate::geo::ip_tags(&host.geo_assets())).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        crate::route_ip::editor(&text, &tags).err().map(|e| e.to_string().into()).unwrap_or_default()
+    });
     actions.on_set_routing_advanced(|on| {
         with_app(|app| {
             app.edit_routing(|settings| settings.advanced = on);
@@ -308,6 +324,15 @@ pub(super) fn wire(actions: &Actions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_keeps_ime_composition_at_the_cursor() {
+        assert_eq!(visible_text("1.1.1.1", "2", 7), "1.1.1.12");
+        assert_eq!(visible_text("192.0..1/24", "2", 6), "192.0.2.1/24");
+        assert_eq!(visible_text("тест.", "рф", 9), "тест.рф");
+        assert_eq!(visible_text("я", "а", 1), "ая");
+        assert_eq!(visible_text("4", "43", i32::MAX), "443");
+    }
 
     #[test]
     fn rule_row_round_trip_keeps_the_core_fields() {

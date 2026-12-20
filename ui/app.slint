@@ -78,6 +78,12 @@ export struct GeoRow {
     value: string,
 }
 
+export struct SettingsHit {
+    title: string,
+    section: int,
+    target: string,
+}
+
 export struct ThemeSwatch {
     name: string,
     bg: color,
@@ -242,6 +248,7 @@ export global AppState {
     in property <string> routing-geo-search-status;
     // Settings.
     in property <[ThemeSwatch]> themes;
+    in property <string> theme-name;
     in property <int> text-scale: 100;
     // 0 HTTP GET, 1 HTTP HEAD, 2 TCP, 3 ICMP.
     in property <int> ping-mode;
@@ -292,6 +299,7 @@ export global AppState {
     in property <bool> auto-update;
     in property <bool> update-on-mobile;
     in property <string> update-info;
+    in property <string> update-notes;
     in property <string> update-banner;
     in property <string> update-detail;
     // 0..1 while downloading, -1 otherwise.
@@ -308,6 +316,7 @@ export global AppState {
     in property <int> xray-ram-limit;
     // IPv6 mode: 0 Off, 1 Auto, 2 On.
     in property <int> ipv6-mode: 0;
+    in property <string> mtu: "1500";
     // Follow provider `mxray-min/max-core-version` headers when connecting.
     in property <bool> follow-core-requirements: true;
     in property <bool> quiet-notification;
@@ -390,6 +399,9 @@ export global Actions {
     callback routing-default-action(int);
     callback routing-keep-panel(bool);
     callback routing-domain-strategy(int);
+    pure callback search-settings(string) -> [SettingsHit];
+    pure callback composed-text(string, string, int) -> string;
+    callback routing-ip-error(string) -> string;
     callback routing-rule-edited(int, RuleRow);
     callback routing-rule-removed(int);
     callback routing-rule-moved(int, int);
@@ -442,6 +454,8 @@ export global Actions {
     callback set-health-watchdog(bool);
     callback set-xray-ram-limit(int);
     callback set-ipv6-mode(int);
+    pure callback valid-mtu(string) -> bool;
+    callback set-mtu(string);
     callback set-follow-core-requirements(bool);
     callback set-sub-id-mode(int);
     callback set-sub-hwid(string);
@@ -773,46 +787,57 @@ component Segment inherits Rectangle {
 }
 
 // − value + stepper for small numbers (threads, timeout).
-component Stepper inherits HorizontalLayout {
+component Stepper inherits VerticalLayout {
     in property <string> title;
     in property <string> value;
     callback minus();
     callback plus();
-    spacing: 4px;
-    // Wraps on narrow screens instead of pushing the buttons off the edge.
-    Text {
+    spacing: 6px;
+    in property <bool> stacked;
+    if root.stacked: Text {
         text: root.title;
-        font-size: Theme.fs-body;
-        font-weight: 600;
-        vertical-alignment: center;
-        horizontal-stretch: 1;
+        font-size: Theme.fs-title;
+        font-weight: 500;
         wrap: word-wrap;
     }
-    Button {
-        text: "−";
-        width: 44px;
-        clicked => {
-            root.minus();
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: root.stacked ? center : stretch;
+        if !root.stacked: Text {
+            text: root.title;
+            font-size: Theme.fs-title;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
         }
-    }
-    Text {
-        text: root.value;
-        font-size: Theme.fs-body;
-        min-width: 52px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    Button {
-        text: "+";
-        width: 44px;
-        clicked => {
-            root.plus();
+        Button {
+            text: "−";
+            width: 44px;
+            clicked => {
+                root.minus();
+            }
+        }
+        Text {
+            text: root.value;
+            font-size: Theme.fs-body;
+            min-width: 52px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        Button {
+            text: "+";
+            width: 44px;
+            clicked => {
+                root.plus();
+            }
         }
     }
 }
 
 component PageHeader inherits HorizontalLayout {
     in property <string> text;
+    in property <length> title-size: Theme.fs-heading;
     callback back();
     padding-left: 4px;
     padding-right: 16px;
@@ -821,15 +846,17 @@ component PageHeader inherits HorizontalLayout {
     spacing: 4px;
     IconButton {
         icon: Icons.back;
-                        label: "Назад";
+        label: "Назад";
         clicked => {
             root.back();
         }
     }
     Text {
         text: root.text;
-        font-size: Theme.fs-heading;
-        font-weight: 800;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+        font-size: root.title-size;
+        font-weight: 700;
         vertical-alignment: center;
     }
 }
@@ -1405,12 +1432,14 @@ component PageTitle inherits HorizontalLayout {
         text: root.text;
         font-size: Theme.fs-heading;
         font-weight: 800;
+        wrap: word-wrap;
     }
 }
 
 component NavItem inherits Rectangle {
     in property <image> icon;
     in property <string> text;
+    in property <length> label-size: Theme.fs-caption;
     in property <bool> active;
     callback clicked();
     horizontal-stretch: 1;
@@ -1435,11 +1464,11 @@ component NavItem inherits Rectangle {
         }
         Text {
             text: root.text;
-            font-size: Theme.fs-caption;
+            font-size: root.label-size;
             font-weight: root.active ? 700 : 500;
             color: root.active ? Theme.fg : Theme.muted;
             horizontal-alignment: center;
-            // A narrow floating window: the labels shorten, not overlap.
+            // Keep the labels readable in narrow windows.
             overflow: elide;
         }
     }
@@ -1499,6 +1528,7 @@ component NavRail inherits Rectangle {
 
 component ChoiceRow inherits Rectangle {
     in property <image> icon;
+    in property <image> end-icon: Icons.chevron;
     in property <string> title;
     in property <string> value;
     in property <bool> enabled: true;
@@ -1530,6 +1560,7 @@ component ChoiceRow inherits Rectangle {
             spacing: 2px;
             Text {
                 text: root.title;
+                wrap: word-wrap;
                 font-size: Theme.fs-body;
                 font-weight: 600;
             }
@@ -1541,7 +1572,7 @@ component ChoiceRow inherits Rectangle {
             }
         }
         Image {
-            source: Icons.chevron;
+            source: root.end-icon;
             width: 21px;
             colorize: Theme.muted;
             vertical-alignment: center;
@@ -1551,23 +1582,35 @@ component ChoiceRow inherits Rectangle {
 
 component FieldBox inherits VerticalLayout {
     in property <string> label;
+    in property <string> error;
     in property <string> placeholder;
     in-out property <string> text;
     in property <bool> multiline;
     callback edited();
+    // On Android the IME may keep the last digits in preedit until focus
+    // moves. Read the settled text and cursor together after the event.
+    out property <string> visible-text: input.preedit-text == "" ? input.text
+        : Actions.composed-text(input.text, input.preedit-text, input.cursor-position-byte-offset);
+    callback visible-edited();
+    changed visible-text => {
+        if input.has-focus {
+            root.visible-edited();
+        }
+    }
     spacing: 6px;
     Text {
-        text: root.label;
+        text: root.error == "" ? root.label : root.error;
         font-size: Theme.fs-caption;
         font-weight: 600;
-        color: Theme.muted;
+        color: root.error == "" ? Theme.muted : Theme.danger;
+        wrap: word-wrap;
     }
     Rectangle {
         height: root.multiline ? 96px : 42px;
         border-radius: 10px;
         background: Theme.bg;
         border-width: input.has-focus ? 2px : 1px;
-        border-color: input.has-focus ? Theme.accent : Theme.line;
+        border-color: root.error != "" ? Theme.danger : input.has-focus ? Theme.accent : Theme.line;
         input := TextInput {
             x: 12px;
             width: parent.width - 24px;
@@ -1582,7 +1625,7 @@ component FieldBox inherits VerticalLayout {
                 root.edited();
             }
         }
-        if input.text == "": Text {
+        if root.visible-text == "": Text {
             x: 12px;
             width: parent.width - 24px;
             height: parent.height;
@@ -1629,6 +1672,11 @@ component RuleCard inherits Card {
             Switch {
                 checked: root.rule.enabled;
                 toggled => {
+                    if self.checked && Actions.routing-ip-error(root.rule.ips) != "" {
+                        self.checked = false;
+                        root.edit();
+                        return;
+                    }
                     Actions.routing-rule-edited(root.index, {
                         enabled: self.checked,
                         action: root.rule.action,
@@ -1664,9 +1712,8 @@ component RuleEditor inherits Rectangle {
     property <bool> enabled: true;
     property <int> action;
     property <int> network;
-    property <string> domains;
-    property <string> ips;
-    property <string> ports;
+    property <string> ip-error;
+    property <bool> removing-ip;
 
     function load() {
         if (root.index < 0 || root.index >= AppState.routing-rules.length) {
@@ -1676,9 +1723,11 @@ component RuleEditor inherits Rectangle {
         root.enabled = rule.enabled;
         root.action = rule.action;
         root.network = rule.network;
-        root.domains = rule.domains;
-        root.ips = rule.ips;
-        root.ports = rule.ports;
+        domains-field.text = rule.domains;
+        ips-field.text = rule.ips;
+        root.ip-error = Actions.routing-ip-error(ips-field.text);
+        root.removing-ip = false;
+        ports-field.text = rule.ports;
     }
     init => {
         root.load();
@@ -1687,14 +1736,25 @@ component RuleEditor inherits Rectangle {
         if (root.index < 0 || root.index >= AppState.routing-rules.length) {
             return;
         }
+        root.ip-error = Actions.routing-ip-error(ips-field.visible-text);
+        // Clearing the field while replacing an address must not turn a
+        // combined rule into a port-only rule during the next pause.
+        root.removing-ip = root.enabled && ips-field.visible-text == "" && AppState.routing-rules[root.index].ips != "";
+        if root.removing-ip || (root.enabled && root.ip-error != "") {
+            return;
+        }
+        root.save();
+    }
+    function save() {
+        root.removing-ip = false;
         Actions.routing-rule-edited(root.index, {
             enabled: root.enabled,
             action: root.action,
             action-title: root.action == 0 ? "Через VPN" : root.action == 1 ? "Напрямую" : "Блокировать",
             summary: "",
-            domains: root.domains,
-            ips: root.ips,
-            ports: root.ports,
+            domains: domains-field.visible-text,
+            ips: ips-field.visible-text,
+            ports: ports-field.visible-text,
             network: root.network,
         });
     }
@@ -1773,29 +1833,31 @@ component RuleEditor inherits Rectangle {
                     VerticalLayout {
                         padding: 14px;
                         spacing: 12px;
-                        FieldBox {
+                        domains-field := FieldBox {
                             label: "Домены и списки сайтов";
                             placeholder: "example.com, domain:ru, geosite:category-ru";
                             multiline: true;
-                            text <=> root.domains;
-                            edited => {
+                            visible-edited => {
                                 root.commit();
                             }
                         }
-                        FieldBox {
+                        ips-field := FieldBox {
                             label: "IP-адреса, CIDR и geoip";
+                            error: root.ip-error == "" ? "" : root.ip-error + (root.enabled ? ". Изменения не сохранены." : ". Исправьте перед включением.");
                             placeholder: "geoip:ru, geoip:private, 192.168.0.0/16";
                             multiline: true;
-                            text <=> root.ips;
-                            edited => {
+                            visible-edited => {
                                 root.commit();
                             }
                         }
-                        FieldBox {
+                        if root.removing-ip: Button {
+                            text: "Убрать условие по IP";
+                            clicked => { root.save(); }
+                        }
+                        ports-field := FieldBox {
                             label: "Порты";
                             placeholder: "443 или 80,443,1000-2000";
-                            text <=> root.ports;
-                            edited => {
+                            visible-edited => {
                                 root.commit();
                             }
                         }
@@ -1846,6 +1908,8 @@ component RoutingPage inherits Rectangle {
     in property <length> bottom-inset;
     // The side padding: more on a wide screen, keeping a centered column.
     in property <length> side: 12px;
+    in property <string> target;
+    callback back();
     callback pick(int);
     callback open-apps();
     callback edit-rule(int);
@@ -1853,16 +1917,44 @@ component RoutingPage inherits Rectangle {
     property <string> geo-query;
     background: Theme.bg;
     VerticalLayout {
-        PageTitle {
+        if root.target == "": PageTitle {
             text: "Маршрутизация";
             padding-left: root.side + 6px;
         }
-        Flickable {
+        if root.target != "": PageHeader {
+            text: "Маршрутизация";
+            back => { root.back(); }
+        }
+        if root.target == "profiles" && !AppState.routing-advanced: Text {
+            text: "Для профилей и правил включите продвинутую маршрутизацию.";
+            color: Theme.accent;
+            wrap: word-wrap;
+        }
+        if root.target == "simple" && AppState.routing-advanced: Text {
+            text: "Простые правила доступны при выключенной продвинутой маршрутизации.";
+            color: Theme.accent;
+            wrap: word-wrap;
+        }
+        routes := Flickable {
             vertical-stretch: 1;
             content-width: self.width;
             // Wrapped descriptions and repeated rows can extend beyond the
             // preferred height. Scroll to the actual bottom of the last card.
             content-height: network-card.y + network-card.height + root.bottom-inset + 12px;
+            property <bool> pending: root.target != "";
+            Timer {
+                interval: 30ms;
+                running: routes.pending;
+                triggered => {
+                    let pos = root.target == "network" ? network-options.y
+                        : root.target == "geo" ? geo-options.y
+                        : root.target == "portal" ? portal.absolute-position.y - content.absolute-position.y
+                        : root.target == "profiles" && AppState.routing-advanced ? direct.y + direct.height
+                        : root.target == "simple" && !AppState.routing-advanced ? direct.y : 0px;
+                    routes.content-y = clamp(38px - pos, min(0px, routes.height - routes.content-height), 0px);
+                    routes.pending = false;
+                }
+            }
             content := VerticalLayout {
                 x: 0px;
                 y: 0px;
@@ -1892,7 +1984,7 @@ component RoutingPage inherits Rectangle {
                         text: AppState.routing-advanced ? "НЕЗАВИСИМО ОТ ПРАВИЛ" : "НАПРЯМУЮ";
                     }
                 }
-                Card {
+                direct := Card {
                     VerticalLayout {
                         padding: 14px;
                         spacing: 14px;
@@ -1923,7 +2015,7 @@ component RoutingPage inherits Rectangle {
                             }
                         }
                         if !AppState.routing-advanced: Divider { }
-                        ToggleRow {
+                        portal := ToggleRow {
                             title: "Вход в публичный Wi-Fi";
                             hint: "Пропускать страницы авторизации Wi-Fi (метро, аэропорты, кафе) мимо VPN.";
                             checked: AppState.bypass-captive-portal;
@@ -2104,7 +2196,7 @@ component RoutingPage inherits Rectangle {
                         text: "GEO-БАЗЫ И СПИСКИ";
                     }
                 }
-                Card {
+                geo-options := Card {
                     VerticalLayout {
                         padding: 14px;
                         spacing: 10px;
@@ -2193,7 +2285,7 @@ component RoutingPage inherits Rectangle {
                         text: "СЕРВЕР ПО СЕТИ";
                     }
                 }
-                Card {
+                network-options := Card {
                     VerticalLayout {
                         padding: 14px;
                         spacing: 8px;
@@ -2327,6 +2419,7 @@ component RoutingPage inherits Rectangle {
 
 component AppsPage inherits Rectangle {
     in property <length> bottom-inset;
+    in property <string> initial-filter;
     callback back();
     background: Theme.bg;
     TouchArea { }
@@ -2378,7 +2471,7 @@ component AppsPage inherits Rectangle {
             }
             ToggleRow {
                 title: "Системные и скрытые";
-                hint: "Поиск учитывает и пакеты без значка.";
+                hint: "Поиск всегда находит приложения без значка, включая Android Auto.";
                 checked: AppState.show-hidden-apps;
                 toggled(on) => { Actions.show-hidden-apps(on); }
             }
@@ -2389,6 +2482,7 @@ component AppsPage inherits Rectangle {
                 border-width: 1px;
                 border-color: search.has-focus ? Theme.accent : Theme.outline;
                 search := TextInput {
+                    text: root.initial-filter;
                     x: 16px;
                     width: parent.width - 32px;
                     height: parent.height;
@@ -2396,11 +2490,11 @@ component AppsPage inherits Rectangle {
                     font-size: Theme.fs-body;
                     color: Theme.fg;
                     single-line: true;
-                    edited => {
-                        Actions.filter-apps(self.text);
-                    }
+                    property <string> displayed: self.preedit-text == "" ? self.text
+                        : Actions.composed-text(self.text, self.preedit-text, self.cursor-position-byte-offset);
+                    changed displayed => { Actions.filter-apps(self.displayed); }
                 }
-                if search.text == "": Text {
+                if search.displayed == "": Text {
                     x: 16px;
                     text: "Название или пакет приложения";
                     font-size: Theme.fs-body;
@@ -2518,7 +2612,7 @@ component AppsPage inherits Rectangle {
 component ThemeTile inherits Rectangle {
     in property <ThemeSwatch> swatch;
     callback clicked();
-    height: 64px;
+    min-height: max(64px, 42px + name.preferred-height);
     border-radius: 10px;
     border-width: root.swatch.active ? 2px : 1px;
     border-color: root.swatch.active ? Theme.accent : Theme.line.with-alpha(0.5);
@@ -2544,976 +2638,1467 @@ component ThemeTile inherits Rectangle {
             background: root.swatch.accent;
         }
     }
-    Text {
+    name := Text {
         x: 8px;
-        y: parent.height - self.height - 7px;
+        y: 34px;
         width: parent.width - 16px;
+        height: parent.height - 42px;
         text: root.swatch.name;
         font-size: Theme.fs-caption;
         font-weight: 600;
         color: root.swatch.fg;
-        overflow: elide;
+        wrap: word-wrap;
+        vertical-alignment: center;
+    }
+}
+
+// The menu stays mounted while a detail or the app picker is open. This
+// preserves the search text and scroll offset, including on Android Back.
+global SettingsNav {
+    // IDs shared with the search index in src/app/settings_search.rs.
+    out property <[string]> titles: [
+        "Настройки", "Подключение", "Автоподключение и фон", "Серверы и пинг",
+        "Подписки", "Оформление", "Ядро Xray", "О приложении",
+        "Маршрутизация → Приложения", "Маршрутизация", "Поддержка",
+    ];
+    out property <[image]> icons: [
+        @image-url("icons/settings.svg"), @image-url("icons/prefs-vpn.svg"),
+        @image-url("icons/prefs-auto.svg"), @image-url("icons/prefs-ping.svg"),
+        @image-url("icons/prefs-sub.svg"), @image-url("icons/prefs-theme.svg"),
+        @image-url("icons/prefs-core.svg"), Icons.info, Icons.apps,
+        @image-url("icons/route.svg"), @image-url("icons/prefs-report.svg"),
+    ];
+    out property <[string]> summaries: [
+        "",
+        AppState.tunnel-mode == 2 ? "Прокси · SOCKS5 и HTTP"
+            : (AppState.tunnel-mode == 0 ? "VPN" : "VPN + прокси")
+                + (AppState.ipv6-mode == 0 ? " · IPv4" : AppState.ipv6-mode == 1 ? " · IPv6 авто" : " · IPv6")
+                + " · MTU " + AppState.mtu,
+        AppState.connect-off-wifi ? "Без Wi-Fi · Включено"
+            : AppState.autoconnect ? "При запуске DUORAY" : "Запуск, Wi-Fi и резерв",
+        ["HTTP GET", "HEAD", "TCP", "ICMP"][AppState.ping-mode] + " · Таймаут " + (AppState.ping-timeout / 1000) + " с",
+        AppState.happ-enabled ? "Happ Spoof · HWID" : "Обновление и HWID",
+        AppState.theme-name + " · Текст " + AppState.text-scale + " %",
+        AppState.core-label + " · Журнал",
+        "DUORAY " + AppState.version + " · Обновления",
+    ];
+}
+
+// A repeated layout can estimate a single-line height before wrapping.
+// Measure both labels at their final width, including enlarged system text.
+component SettingsRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> value;
+    in property <bool> selected;
+    in property <bool> divided;
+    callback clicked();
+    property <bool> narrow: self.width < 250px * Theme.text-scale;
+    property <length> label-x: root.narrow ? 44px : 52px;
+    property <length> copy-height: heading.preferred-height + caption.preferred-height + 3px;
+    height: max(70px, root.copy-height + 24px);
+    border-radius: Theme.radius;
+    background: root.selected ? Theme.tonal : touch.pressed ? Theme.fg.with-alpha(0.06) : transparent;
+    accessible-role: button;
+    accessible-label: root.title + ". " + root.value;
+    accessible-action-default => { root.clicked(); }
+    if root.divided && !root.selected: Divider {
+        x: root.label-x;
+        y: 0px;
+        width: parent.width - self.x - 14px;
+        background: Theme.line.with-alpha(0.22);
+    }
+    Image {
+        x: root.narrow ? 10px : 15px;
+        width: 23px;
+        height: 23px;
+        colorize: Theme.accent;
+        source: root.icon;
+    }
+    heading := Text {
+        x: root.label-x;
+        y: (parent.height - root.copy-height) / 2;
+        width: max(1px, parent.width - self.x - (root.narrow ? 30px : 36px));
+        height: self.preferred-height;
+        text: root.title;
+        font-size: (root.narrow ? 15px : 16px) * Theme.text-scale;
+        font-weight: 500;
+        color: root.selected ? Theme.on-tonal : Theme.fg;
+        wrap: word-wrap;
+    }
+    caption := Text {
+        x: root.label-x;
+        y: heading.y + heading.height + 3px;
+        width: heading.width;
+        height: self.preferred-height;
+        text: root.value;
+        font-size: Theme.fs-small;
+        color: root.selected ? Theme.on-tonal.with-alpha(0.85) : Theme.fg.with-alpha(0.74);
+        wrap: word-wrap;
+    }
+    Image {
+        x: parent.width - self.width - 10px;
+        width: 19px;
+        height: 19px;
+        colorize: Theme.muted;
+        source: Icons.chevron;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+
+component MenuGroup inherits Card {
+    in property <[int]> sections;
+    in property <int> active;
+    callback select(int);
+    VerticalLayout {
+        for id[i] in root.sections: SettingsRow {
+            divided: i > 0;
+            selected: root.active == id;
+            title: SettingsNav.titles[id];
+            icon: SettingsNav.icons[id];
+            value: SettingsNav.summaries[id];
+            clicked => { root.select(id); }
+        }
+    }
+}
+
+// Use measured heights so a search lands on the right group at any font
+// size. Apply the offset once after layout, then let the user scroll freely.
+component SettingsPanel inherits Flickable {
+    in property <length> bottom-inset;
+    in property <length> side;
+    in property <string> target;
+    in property <length> target-y;
+    in property <bool> narrow;
+    vertical-stretch: 1;
+    content-width: self.width;
+    content-height: end.y + root.bottom-inset + 12px;
+    property <bool> pending: root.target != "";
+    changed target => { root.pending = true; }
+    Timer {
+        interval: 30ms;
+        running: root.pending;
+        triggered => {
+            root.content-y = clamp(32px - root.target-y, min(0px, root.height - root.content-height), 0px);
+            root.pending = false;
+        }
+    }
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: self.preferred-height;
+        padding-left: root.side;
+        padding-right: root.side;
+        padding-top: 4px;
+        spacing: 12px;
+        alignment: start;
+        @children
+        end := Rectangle { height: 0px; }
+    }
+}
+
+component SettingsGroup inherits Card {
+    in property <bool> selected;
+    border-color: root.selected ? Theme.accent : Theme.outline;
+    border-width: root.selected ? 2px : 1px;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 14px;
+        @children
+    }
+}
+
+component SettingsLabel inherits HorizontalLayout {
+    in property <string> text;
+    padding-left: 6px;
+    padding-top: 6px;
+    Text {
+        text: root.text;
+        font-size: Theme.fs-small;
+        font-weight: 600;
+        color: Theme.accent;
+        wrap: word-wrap;
+    }
+}
+
+
+// Put explanations under both controls. In particular at 150% text size,
+// reserving a column for each icon leaves too little room for a sentence.
+component SettingsToggle inherits VerticalLayout {
+    in property <string> title;
+    in property <string> hint;
+    in property <string> details;
+    in-out property <bool> checked;
+    property <bool> expanded;
+    callback toggled(bool);
+    spacing: 3px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.title;
+            font-size: Theme.fs-title;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
+        }
+        if root.details != "": IconButton {
+            icon: Icons.info;
+            label: (root.expanded ? "Скрыть подробности. " : "Подробнее. ") + root.title;
+            highlighted: root.expanded;
+            tint: Theme.fg.with-alpha(0.74);
+            clicked => { root.expanded = !root.expanded; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Switch {
+                accessible-label: root.title;
+                checked <=> root.checked;
+                toggled => { root.toggled(self.checked); }
+            }
+        }
+    }
+    if root.hint != "": Text {
+        text: root.expanded ? root.details : root.hint;
+        font-size: Theme.fs-small;
+        color: Theme.fg.with-alpha(0.74);
+        wrap: word-wrap;
+    }
+}
+
+component SettingsActions inherits Rectangle {
+    in property <string> first;
+    in property <string> second;
+    callback left-clicked();
+    callback right-clicked();
+    property <bool> stacked: self.width < 2 * max(left-action.min-width, right-action.min-width) + 8px;
+    height: root.stacked ? 96px : 44px;
+    left-action := Button {
+        x: 0px;
+        y: 0px;
+        width: root.stacked ? root.width : (root.width - 8px) / 2;
+        text: root.first;
+        clicked => { root.left-clicked(); }
+    }
+    right-action := Button {
+        x: root.width - self.width;
+        y: root.stacked ? 52px : 0px;
+        width: left-action.width;
+        text: root.second;
+        clicked => { root.right-clicked(); }
+    }
+}
+
+
+component ConnectionSettings inherits SettingsPanel {
+    property <string> mtu-draft: AppState.mtu;
+    property <bool> mtu-valid: Actions.valid-mtu(root.mtu-draft);
+    target-y: mode-card.selected ? mode-card.y
+        : tunnel.selected ? tunnel.y
+        : protection.selected ? protection.y : 0px;
+
+    mode-card := SettingsGroup {
+        selected: root.target == "mode" || root.target == "proxy";
+        Text {
+            text: "Режим работы";
+            font-size: Theme.fs-title;
+            font-weight: 500;
+            wrap: word-wrap;
+        }
+        Rectangle {
+            border-radius: 11px;
+            background: Theme.fg.with-alpha(0.05);
+            HorizontalLayout {
+                padding: 3px;
+                spacing: 3px;
+                for mode[i] in ["VPN", "VPN + прокси", "Прокси"]: Segment {
+                    text: mode;
+                    active: AppState.tunnel-mode == i;
+                    clicked => {
+                        Actions.set-tunnel-mode(i);
+                    }
+                }
+            }
+        }
+        Text {
+            text: AppState.tunnel-mode == 0 ? "VPN с учётом правил маршрутизации." : AppState.tunnel-mode == 1 ? "VPN для телефона и SOCKS5/HTTP для приложений и других устройств." : "Только прокси. Его нужно указать в настройках приложений или Wi-Fi.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        if root.target == "proxy" && AppState.tunnel-mode == 0: Text {
+            text: "Параметры прокси доступны в режимах «VPN + прокси» и «Прокси».";
+            color: Theme.fg.with-alpha(0.74);
+            font-size: Theme.fs-small;
+            wrap: word-wrap;
+        }
+        if AppState.tunnel-mode != 0: SettingsToggle {
+            title: "Доступ через хотспот";
+            hint: "Разрешить доступ устройствам в той же сети.";
+            details: "Прокси открыт для устройств в той же Wi-Fi сети или на точке доступа телефона: укажите его в их настройках сети." + (AppState.tunnel-mode == 1 ? " Локальная сеть идёт мимо VPN." : "") + " Выключено: только приложения на телефоне.";
+            checked: AppState.share-enabled;
+            toggled(on) => {
+                Actions.set-share(on);
+            }
+        }
+        if AppState.tunnel-mode != 0: Text {
+            text: AppState.share-addresses;
+            font-family: "monospace";
+            font-size: Theme.fs-small;
+            color: Theme.fg;
+            wrap: word-wrap;
+        }
+        if AppState.tunnel-mode != 0: Text {
+            text: "Порт SOCKS5";
+            font-size: Theme.fs-title;
+            font-weight: 500;
+        }
+        if AppState.tunnel-mode != 0: HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 76px;
+                height: 42px;
+                border-radius: 10px;
+                background: Theme.bg;
+                border-width: port-input.has-focus ? 2px : 1px;
+                border-color: port-input.has-focus ? Theme.accent : Theme.line;
+                port-input := TextInput {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    single-line: true;
+                    input-type: number;
+                    text: AppState.share-port;
+                    font-size: Theme.fs-small;
+                    color: Theme.fg;
+                    accepted => {
+                        Actions.set-share-port(self.text);
+                    }
+                }
+            }
+            Button {
+                text: "Применить";
+                enabled: port-input.text != AppState.share-port;
+                clicked => {
+                    Actions.set-share-port(port-input.text);
+                }
+            }
+        }
+        if AppState.tunnel-mode != 0: Text {
+            text: "SOCKS5 использует этот порт, HTTP занимает следующий. Выбирайте свободные порты.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        if AppState.tunnel-mode != 0 && AppState.share-enabled && !AppState.local-network: Text {
+            text: "Android не пускает к телефону устройства из сети: разрешите DUORAY доступ к локальной сети.";
+            font-size: Theme.fs-small;
+            color: Theme.warn;
+            wrap: word-wrap;
+        }
+        if AppState.tunnel-mode != 0 && AppState.share-enabled && !AppState.local-network: HorizontalLayout {
+            Button {
+                text: "Разрешить";
+                primary: true;
+                clicked => {
+                    Actions.request-local-network();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+        if AppState.tunnel-mode != 0: SettingsToggle {
+            title: "Логин и пароль";
+            hint: "Без пароля прокси доступен всем приложениям и подключённым к нему устройствам.";
+            details: "Без них прокси может использовать любое приложение на телефоне, в том числе чтобы проверить, включён ли VPN, а с хотспотом — любое устройство в сети. Прокси в настройках Wi-Fi Android логин и пароль не передаёт: для него выключите.";
+            checked: AppState.share-auth;
+            toggled(on) => {
+                Actions.set-share-auth(on);
+            }
+        }
+        if AppState.tunnel-mode != 0 && AppState.share-auth: Text {
+            text: AppState.share-user + " / " + AppState.share-pass;
+            wrap: char-wrap;
+            font-family: "monospace";
+            font-size: Theme.fs-small;
+            color: Theme.fg;
+        }
+        if AppState.tunnel-mode != 0 && AppState.share-auth: SettingsActions {
+            first: "Скопировать";
+            second: "Новый пароль";
+            left-clicked => { Actions.copy-text(AppState.share-user + ":" + AppState.share-pass); }
+            right-clicked => { Actions.new-share-password(); }
+        }
+    }
+
+    tunnel := SettingsGroup {
+        selected: root.target == "ip" || root.target == "mtu";
+        if AppState.tunnel-mode != 2: Text {
+            text: "IPv6";
+            font-size: Theme.fs-title;
+            font-weight: 500;
+        }
+        if AppState.tunnel-mode != 2: HorizontalLayout {
+            spacing: 4px;
+            for label[i] in ["Выкл.", "Авто", "Вкл."]: Segment {
+                text: label;
+                active: AppState.ipv6-mode == i;
+                clicked => {
+                    Actions.set-ipv6-mode(i);
+                }
+            }
+        }
+        if AppState.tunnel-mode != 2: Text {
+            text: AppState.ipv6-mode == 0 ? "Только IPv4." : AppState.ipv6-mode == 1 ? "Использовать IPv6, если он доступен в сети и поддерживается сервером." : "Всегда использовать IPv6. Нужен сервер с поддержкой IPv6.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        if AppState.tunnel-mode != 2: Text {
+            text: root.mtu-valid ? "MTU туннеля" : "Укажите MTU от 1280 до 1500 байт";
+            color: root.mtu-valid ? Theme.fg : Theme.danger;
+            wrap: word-wrap;
+            font-size: Theme.fs-title;
+            font-weight: 500;
+        }
+        if AppState.tunnel-mode != 2: HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 76px;
+                height: 42px;
+                border-radius: 10px;
+                background: Theme.bg;
+                border-width: mtu-input.has-focus ? 2px : 1px;
+                border-color: !root.mtu-valid ? Theme.danger : mtu-input.has-focus ? Theme.accent : Theme.line;
+                mtu-input := TextInput {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    single-line: true;
+                    input-type: number;
+                    text <=> root.mtu-draft;
+                    font-size: Theme.fs-small;
+                    color: Theme.fg;
+                    accepted => { Actions.set-mtu(self.text); }
+                }
+            }
+            Button {
+                text: "Применить";
+                enabled: root.mtu-valid && mtu-input.text != AppState.mtu;
+                clicked => { Actions.set-mtu(mtu-input.text); }
+            }
+        }
+        if AppState.tunnel-mode != 2: Text {
+            text: "1280–1500 байт. При изменении MTU активный VPN переподключится.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        if AppState.tunnel-mode == 2: Text {
+            text: "Для настройки IPv6 и MTU выберите режим с VPN.";
+            color: Theme.fg.with-alpha(0.74);
+            font-size: Theme.fs-small;
+            wrap: word-wrap;
+        }
+    }
+
+    SettingsLabel { text: "Защита"; }
+    protection := SettingsGroup {
+        selected: root.target == "kill" || root.target == "always";
+        SettingsToggle {
+            title: "Kill switch";
+            hint: "Блокировать интернет при обрыве VPN.";
+            details: "Если подключение оборвалось, интернет пропадает, а не идёт мимо VPN. Вернуть его: «Подключить» или «Отключить». Если Android выгрузит само приложение, защитит только системное «Блокировать соединения без VPN» в настройках постоянного VPN ниже.";
+            checked: AppState.kill-switch;
+            toggled(on) => {
+                Actions.set-kill-switch(on);
+            }
+        }
+        Divider { }
+        VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: "Постоянный VPN";
+                font-size: Theme.fs-title;
+                font-weight: 500;
+            }
+            Text {
+                text: "Android запустит VPN при включении телефона. Если запретить соединения без VPN, приложения из списка обхода останутся без сети.";
+                font-size: Theme.fs-small;
+                color: Theme.fg.with-alpha(0.74);
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                Button {
+                    text: "Настройки VPN";
+                    clicked => {
+                        Actions.open-settings("vpn");
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+}
+
+component AutomaticSettings inherits SettingsPanel {
+    target-y: startup.selected ? startup.y
+        : failover.selected ? failover.y
+        : permissions.selected ? permissions.y : 0px;
+
+    startup := SettingsGroup {
+        selected: root.target == "boot" || root.target == "wifi";
+        SettingsToggle {
+            title: "При запуске DUORAY";
+            hint: "Подключаться к последнему выбранному серверу.";
+            checked: AppState.autoconnect;
+            toggled(on) => {
+                Actions.set-autoconnect(on);
+            }
+        }
+        Divider { }
+        SettingsToggle {
+            title: "VPN без Wi‑Fi";
+            hint: "Включать при переходе на мобильную сеть.";
+            details: "Когда телефон переходит с Wi‑Fi на мобильную сеть, DUORAY сам включает VPN. Для этого разрешите приложению работать в фоне.";
+            checked: AppState.connect-off-wifi;
+            toggled(on) => {
+                Actions.set-connect-off-wifi(on);
+            }
+        }
+        if AppState.connect-off-wifi: SettingsToggle {
+            title: "Отключать на Wi‑Fi";
+            hint: "Отключать только VPN, запущенный автоматически.";
+            details: "При возврате на Wi‑Fi DUORAY отключит VPN, если сам включил его в мобильной сети. Подключение вручную останется активным.";
+            checked: AppState.disconnect-on-wifi;
+            toggled(on) => {
+                Actions.set-disconnect-on-wifi(on);
+            }
+        }
+    }
+
+    SettingsLabel { text: "Если сервер недоступен"; }
+    failover := SettingsGroup {
+        selected: root.target == "live" || root.target == "reserve";
+        SettingsToggle {
+            title: "Живой пинг";
+            hint: "Проверять активный сервер каждые 5 секунд, пока приложение открыто.";
+            details: "Пока DUORAY открыт, раз в 5 секунд проверяет задержку подключённого сервера. Выключите, если оператор режет частые запросы: тогда «Держать подключение» не заметит, что сервер перестал отвечать.";
+            checked: AppState.live-ping;
+            toggled(on) => {
+                Actions.set-live-ping(on);
+            }
+        }
+        Divider { }
+        SettingsToggle {
+            title: "Держать подключение";
+            hint: !AppState.live-ping ? "Сначала включите живой пинг." : AppState.reserve-count > 0 ? "При сбое проверить резервные серверы (" + AppState.reserve-count + ")." : "При сбое проверить другие серверы подписки.";
+            details: !AppState.live-ping ? "Включите «Живой пинг», чтобы DUORAY мог заметить сбой." : (AppState.reserve-count > 0 ? "Если сервер перестанет отвечать, DUORAY проверит резерв (" + AppState.reserve-count + "). " : "Если сервер перестанет отвечать, DUORAY проверит другие серверы подписки. ") + "Приоритет у сервера, который уже работал в этой сети. Для Wi-Fi и мобильной сети выбор запоминается отдельно. Если никто не ответит, подключение останется прежним.";
+            checked: AppState.keep-connected;
+            toggled(on) => {
+                Actions.set-keep-connected(on);
+            }
+        }
+        if AppState.keep-connected: Stepper {
+            stacked: root.narrow;
+            title: "Задержка смены сервера";
+            value: AppState.failover-secs + " с";
+            minus => {
+                Actions.set-failover-secs(AppState.failover-secs - 5);
+            }
+            plus => {
+                Actions.set-failover-secs(AppState.failover-secs + 5);
+            }
+        }
+    }
+
+    SettingsLabel { text: "Разрешения Android"; }
+    permissions := SettingsGroup {
+        selected: root.target == "battery" || root.target == "autostart";
+        VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: "Работа в фоне";
+                font-size: Theme.fs-title;
+                font-weight: 500;
+            }
+            Text {
+                text: AppState.battery-unrestricted ? "Работа в фоне разрешена." : "Android может остановить VPN для экономии батареи.";
+                font-size: Theme.fs-small;
+                color: AppState.battery-unrestricted ? Theme.muted : Theme.warn;
+                wrap: word-wrap;
+            }
+            if !AppState.battery-unrestricted: HorizontalLayout {
+                Button {
+                    text: "Разрешить";
+                    primary: true;
+                    clicked => {
+                        Actions.request-background();
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+        if AppState.oem-autostart-required: Text {
+            text: "Автозапуск в системе";
+            font-size: Theme.fs-title;
+            font-weight: 500;
+        }
+        if AppState.oem-autostart-required: Text {
+            text: AppState.oem-autostart-granted ? "Разрешено: прошивка не блокирует запуск DUORAY в фоне." : "Прошивка телефона может блокировать автообновление подписок и восстановление VPN в фоне. Включите автозапуск для DUORAY.";
+            font-size: Theme.fs-small;
+            color: AppState.oem-autostart-granted ? Theme.muted : Theme.warn;
+            wrap: word-wrap;
+        }
+        if AppState.oem-autostart-required: HorizontalLayout {
+            Button {
+                text: "Открыть настройки";
+                clicked => {
+                    Actions.open-settings("autostart");
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+        if root.target == "autostart" && !AppState.oem-autostart-required: Text {
+            text: "На этом устройстве отдельное разрешение на автозапуск не требуется.";
+            color: Theme.fg.with-alpha(0.74);
+            font-size: Theme.fs-small;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component ServerSettings inherits SettingsPanel {
+    target-y: ordering.selected ? ordering.y
+        : probe.selected ? probe.y
+        : parallelism.selected ? parallelism.y : 0px;
+
+    ordering := SettingsGroup {
+        selected: root.target == "sort" || root.target == "switch";
+        SettingsToggle {
+            title: "Сортировать по пингу";
+            hint: "Сначала показывать самые быстрые серверы.";
+            checked: AppState.sort-by-ping;
+            toggled(on) => { Actions.toggle-sort(); }
+        }
+        Divider { }
+        SettingsToggle {
+            title: "Сразу менять сервер";
+            hint: "Переключаться при выборе сервера в списке.";
+            checked: AppState.switch-on-select;
+            toggled(on) => {
+                Actions.set-switch-on-select(on);
+            }
+        }
+    }
+
+    SettingsLabel { text: "Проверка пинга"; }
+    probe := SettingsGroup {
+        selected: root.target == "method" || root.target == "url" || root.target == "ping-mode";
+        HorizontalLayout {
+            spacing: 4px;
+            Segment {
+                text: "HTTP GET";
+                active: AppState.ping-mode == 0;
+                clicked => {
+                    Actions.set-ping-mode(0);
+                }
+            }
+            Segment {
+                text: "HEAD";
+                active: AppState.ping-mode == 1;
+                clicked => {
+                    Actions.set-ping-mode(1);
+                }
+            }
+            Segment {
+                text: "TCP";
+                active: AppState.ping-mode == 2;
+                clicked => {
+                    Actions.set-ping-mode(2);
+                }
+            }
+            Segment {
+                text: "ICMP";
+                active: AppState.ping-mode == 3;
+                clicked => {
+                    Actions.set-ping-mode(3);
+                }
+            }
+        }
+        Text {
+            text: AppState.ping-mode <= 1 ? "Запрос проходит через сервер и проверяет, доступен ли он из этой сети." : "Проверяется только путь до сервера. Даже заблокированный сервер может ответить.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        // Flat `if`s, as in the Happ block above.
+        if AppState.ping-mode <= 1: Text {
+            text: "Адрес проверки";
+            font-size: Theme.fs-title;
+            font-weight: 500;
+        }
+        if AppState.ping-mode <= 1: Rectangle {
+            height: 42px;
+            border-radius: 10px;
+            background: Theme.bg;
+            border-width: url-input.has-focus ? 2px : 1px;
+            border-color: url-input.has-focus ? Theme.accent : Theme.line;
+            url-input := TextInput {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                vertical-alignment: center;
+                single-line: true;
+                text: AppState.ping-url;
+                font-size: Theme.fs-small;
+                color: Theme.fg;
+                accepted => {
+                    Actions.set-ping-url(self.text);
+                }
+                edited => {
+                    Actions.set-ping-url(self.text);
+                }
+            }
+        }
+        if AppState.ping-mode <= 1: Text {
+            text: "Режим";
+            font-size: Theme.fs-title;
+            font-weight: 500;
+        }
+        if AppState.ping-mode <= 1: HorizontalLayout {
+            spacing: 4px;
+            Segment {
+                text: "Default";
+                active: AppState.ping-proxy-mode == 0;
+                clicked => {
+                    Actions.set-ping-proxy-mode(0);
+                }
+            }
+            Segment {
+                text: "Double";
+                active: AppState.ping-proxy-mode == 1;
+                clicked => {
+                    Actions.set-ping-proxy-mode(1);
+                }
+            }
+            Segment {
+                text: "KeepAlive";
+                active: AppState.ping-proxy-mode == 2;
+                clicked => {
+                    Actions.set-ping-proxy-mode(2);
+                }
+            }
+        }
+        if AppState.ping-mode <= 1: Text {
+            text: AppState.ping-proxy-mode == 0 ? "Default: один запрос, включая установку соединения." : AppState.ping-proxy-mode == 1 ? "Double: два запроса в одной сессии xray без повторного использования соединения. Берётся лучший результат." : "KeepAlive: два запроса через один транспорт. Второй идёт по уже установленному соединению; берётся лучший результат.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        if AppState.ping-mode > 1 && (root.target == "url" || root.target == "ping-mode"): Text {
+            text: "Адрес и режим проверки доступны для HTTP GET и HEAD.";
+            color: Theme.fg.with-alpha(0.74);
+            font-size: Theme.fs-small;
+            wrap: word-wrap;
+        }
+    }
+
+    parallelism := SettingsGroup {
+        selected: root.target == "threads" || root.target == "timeout";
+        Stepper {
+            stacked: root.narrow;
+            title: "Потоки Wi‑Fi";
+            value: AppState.ping-threads;
+            minus => {
+                Actions.set-ping-threads(AppState.ping-threads - 1);
+            }
+            plus => {
+                Actions.set-ping-threads(AppState.ping-threads + 1);
+            }
+        }
+        Stepper {
+            stacked: root.narrow;
+            title: "Потоки мобильной сети";
+            value: AppState.mobile-ping-threads;
+            minus => {
+                Actions.set-mobile-ping-threads(AppState.mobile-ping-threads - 1);
+            }
+            plus => {
+                Actions.set-mobile-ping-threads(AppState.mobile-ping-threads + 1);
+            }
+        }
+        Text {
+            text: "Если оператор ограничивает частые подключения, уменьшите число потоков.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        Stepper {
+            stacked: root.narrow;
+            title: "Таймаут";
+            value: (AppState.ping-timeout / 1000) + " с";
+            minus => {
+                Actions.set-ping-timeout(AppState.ping-timeout - 1000);
+            }
+            plus => {
+                Actions.set-ping-timeout(AppState.ping-timeout + 1000);
+            }
+        }
+    }
+}
+
+component SubscriptionSettings inherits SettingsPanel {
+    target-y: identity.selected ? identity.y
+        : schedule.selected ? schedule.y : 0px;
+
+    SettingsLabel { text: "Совместимость"; }
+    identity := SettingsGroup {
+        selected: root.target == "hwid" || root.target == "happ";
+        SettingsToggle {
+            title: "Отправлять HWID";
+            hint: "Передавать модель, ОС и идентификатор устройства.";
+            details: "Заголовки x-hwid, ОС и модель. Нужны панелям с лимитом устройств. Если выключить, уходит только User-Agent.";
+            checked: AppState.send-device-info;
+            toggled(on) => {
+                Actions.set-send-device-info(on);
+            }
+        }
+        SettingsToggle {
+            title: "Happ Spoof";
+            hint: "Представляться клиентом Happ.";
+            details: "Представляться клиентом Happ — для панелей, которые отдают подписку только ему. По умолчанию DUORAY представляется собой.";
+            checked: AppState.happ-enabled;
+            toggled(on) => {
+                Actions.set-happ(on);
+            }
+        }
+        // Flat `if`s: Slint under-measures wrapped text in a
+        // conditional sub-layout.
+        if AppState.happ-enabled: HorizontalLayout {
+            spacing: 4px;
+            for os[i] in ["Android", "iOS", "Windows", "macOS"]: Segment {
+                text: os;
+                active: AppState.happ-os == i;
+                clicked => {
+                    Actions.set-happ-os(i);
+                }
+            }
+        }
+        if AppState.happ-enabled: Text {
+            text: AppState.happ-ua + "\nHWID " + AppState.happ-hwid;
+            font-family: "monospace";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: char-wrap;
+        }
+        if AppState.happ-enabled: SettingsActions {
+            first: "Новые ID";
+            second: "Другое устройство";
+            left-clicked => { Actions.happ-new-ids(); }
+            right-clicked => { Actions.happ-new-device(); }
+        }
+    }
+
+    SettingsLabel { text: "Обновление подписок"; }
+    schedule := SettingsGroup {
+        selected: root.target == "alarm";
+        if AppState.exact-alarm-granted: Text {
+            text: "Обновление по расписанию разрешено. Интервал можно задать в меню подписки.";
+            color: Theme.fg.with-alpha(0.74);
+            font-size: Theme.fs-small;
+            wrap: word-wrap;
+        }
+        if !AppState.exact-alarm-granted: Text {
+            text: "Точные будильники";
+            font-size: Theme.fs-title;
+            font-weight: 500;
+        }
+        if !AppState.exact-alarm-granted: Text {
+            text: "Разрешите обновлять подписки по расписанию, даже когда телефон спит.";
+            font-size: Theme.fs-small;
+            color: Theme.warn;
+            wrap: word-wrap;
+        }
+        if !AppState.exact-alarm-granted: HorizontalLayout {
+            Button {
+                text: "Разрешить";
+                primary: true;
+                clicked => {
+                    Actions.open-settings("alarms");
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+    }
+}
+
+component AppearanceSettings inherits SettingsPanel {
+    property <int> theme-cols: root.side > 12px ? 3 : 2;
+    property <bool> theme-open: root.target == "theme";
+    changed target => { root.theme-open = root.target == "theme"; }
+    target-y: appearance.selected ? appearance.y
+        : notifications.selected ? notifications.y
+        : widgets.selected ? widgets.y : 0px;
+
+    appearance := SettingsGroup {
+        selected: root.target == "theme" || root.target == "size" || root.target == "type";
+        ChoiceRow {
+            title: "Тема";
+            value: AppState.theme-name;
+            icon: SettingsNav.icons[5];
+            end-icon: root.theme-open ? Icons.expand-less : Icons.expand-more;
+            clicked => { root.theme-open = !root.theme-open; }
+        }
+        // Two tiles a row, three on a wide screen.
+        for row in (root.theme-open ? (AppState.themes.length + root.theme-cols - 1) / root.theme-cols : 0): HorizontalLayout {
+            spacing: 8px;
+            for col in root.theme-cols: VerticalLayout {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                if row * root.theme-cols + col < AppState.themes.length: ThemeTile {
+                    swatch: AppState.themes[row * root.theme-cols + col];
+                    clicked => {
+                        Actions.set-theme(row * root.theme-cols + col);
+                    }
+                }
+            }
+        }
+        Divider { }
+        Stepper {
+            stacked: root.narrow;
+            title: "Размер текста";
+            value: AppState.text-scale + " %";
+            minus => {
+                Actions.set-text-scale(AppState.text-scale - 10);
+            }
+            plus => {
+                Actions.set-text-scale(AppState.text-scale + 10);
+            }
+        }
+        SettingsToggle {
+            title: "Показывать тип сервера";
+            checked: AppState.show-server-type;
+            toggled(on) => {
+                Actions.set-show-server-type(on);
+            }
+        }
+    }
+
+    SettingsLabel { text: "Уведомления"; }
+    notifications := SettingsGroup {
+        selected: root.target == "notifications";
+        SettingsToggle {
+            title: "Свернуть уведомление";
+            hint: "Оставить одну строку без значка.";
+            details: "Пока VPN работает, Android требует уведомление, убрать его совсем нельзя. Свёрнутое лежит внизу шторки одной строкой, без значка в строке состояния.";
+            checked: AppState.quiet-notification;
+            toggled(on) => {
+                Actions.set-quiet-notification(on);
+            }
+        }
+        if !AppState.quiet-notification: SettingsToggle {
+            title: "Закреплять в шторке";
+            hint: "Показывать подключение вверху шторки на Android 16 и новее.";
+            checked: AppState.live-update;
+            toggled(on) => {
+                Actions.set-live-update(on);
+            }
+        }
+        SettingsToggle {
+            title: "Скорость в шторке";
+            hint: "Показывать скорость и страну, пока экран включён.";
+            details: "Пока приложение закрыто, уведомление показывает скорость и страну выхода: DUORAY раз в 3 секунды спрашивает счётчики у xray, только при включённом экране.";
+            checked: AppState.background-stats;
+            toggled(on) => {
+                Actions.set-background-stats(on);
+            }
+        }
+    }
+
+    SettingsLabel { text: "Виджеты"; }
+    widgets := SettingsGroup {
+        selected: root.target == "widgets";
+        Text {
+            text: "Выберите виджет для главного экрана. Размер можно изменить после добавления.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        SettingsActions {
+            first: "Кнопка";
+            second: "Подключение";
+            left-clicked => { Actions.pin-widget("button"); }
+            right-clicked => { Actions.pin-widget("status"); }
+        }
+        SettingsActions {
+            first: "Подробно";
+            second: "Избранное";
+            left-clicked => { Actions.pin-widget("detail"); }
+            right-clicked => { Actions.pin-widget("favorites"); }
+        }
+    }
+}
+
+component EngineSettings inherits SettingsPanel {
+    callback cores();
+    target-y: version.selected ? version.y
+        : watchdog.selected ? watchdog.y
+        : journal.selected ? journal.y : 0px;
+
+    version := SettingsGroup {
+        selected: root.target == "version";
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Text {
+                    text: AppState.core-label;
+                    wrap: word-wrap;
+                    font-size: Theme.fs-body;
+                    font-weight: 600;
+                }
+            }
+            Button {
+                text: "Выбрать";
+                clicked => {
+                    root.cores();
+                }
+            }
+        }
+    }
+
+    watchdog := SettingsGroup {
+        selected: root.target == "watch" || root.target == "ram";
+        SettingsToggle {
+            title: "Контроль ядра";
+            hint: "Перезапускать Xray при зависании, сохраняя VPN.";
+            checked: AppState.health-watchdog;
+            toggled(on) => {
+                Actions.set-health-watchdog(on);
+            }
+        }
+        Divider { }
+        VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: root.narrow ? "Лимит памяти, МБ" : "Лимит памяти Xray";
+                font-size: Theme.fs-title;
+                font-weight: 500;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                for opt in [
+                    { label: "Выкл.", mb: 0 },
+                    { label: "150 МБ", mb: 150 },
+                    { label: "200 МБ", mb: 200 },
+                    { label: "300 МБ", mb: 300 },
+                ]: Segment {
+                    text: root.narrow && opt.mb != 0 ? "" + opt.mb : opt.label;
+                    active: AppState.xray-ram-limit == opt.mb;
+                    clicked => {
+                        Actions.set-xray-ram-limit(opt.mb);
+                    }
+                }
+            }
+            Text {
+                text: AppState.xray-ram-limit == 0 ? "Перезапуск по памяти выключен." : "Если Xray займёт больше " + AppState.xray-ram-limit + " МБ, ядро мягко перезапустится, чтобы система не убила VPN.";
+                font-size: Theme.fs-small;
+                color: Theme.fg.with-alpha(0.74);
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    SettingsLabel { text: "Журнал Xray"; }
+    journal := SettingsGroup {
+        selected: root.target == "journal";
+        Button {
+            text: AppState.xray-log == "" ? "Показать" : "Обновить";
+            clicked => {
+                Actions.load-log();
+            }
+        }
+        if AppState.xray-log != "": Text {
+            text: AppState.xray-log;
+            font-family: "monospace";
+            font-size: 10px;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: char-wrap;
+        }
+    }
+}
+
+component AboutSettings inherits SettingsPanel {
+    property <bool> show-notes;
+    target-y: updates.selected ? updates.y
+        : reports.selected ? reports.y
+        : project.selected ? project.y : 0px;
+
+    SettingsLabel { text: "Обновления"; }
+    updates := SettingsGroup {
+        selected: root.target == "updates";
+        SettingsToggle {
+            title: "Проверять обновления";
+            hint: "Загружать по Wi-Fi. Установка только с вашего согласия.";
+            details: "В любой сети: по Wi-Fi и по мобильной. Новая версия скачивается сама по Wi-Fi и проверяется по цифровой подписи. Устанавливается только по вашему нажатию.";
+            checked: AppState.auto-update;
+            toggled(on) => {
+                Actions.set-auto-update(on);
+            }
+        }
+        if AppState.auto-update: SettingsToggle {
+            title: "Мобильная сеть";
+            hint: "Автоматически загружать APK в мобильной сети.";
+            details: "Обновление, около 35 МБ, скачивается само и без Wi-Fi. Выключено: без Wi-Fi о новой версии сообщит баннер над списком серверов, загрузка начнётся по нажатию.";
+            checked: AppState.update-on-mobile;
+            toggled(on) => {
+                Actions.set-update-on-mobile(on);
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: "Проверить сейчас";
+                clicked => {
+                    Actions.check-update();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+        if AppState.update-info != "": Text {
+            text: AppState.update-info;
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        if AppState.update-notes != "": Button {
+            text: root.show-notes ? "Скрыть изменения" : "Что нового";
+            clicked => { root.show-notes = !root.show-notes; }
+        }
+        if AppState.update-notes != "" && root.show-notes: Text {
+            text: AppState.update-notes;
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.82);
+            wrap: word-wrap;
+        }
+    }
+
+    SettingsLabel { text: "Диагностика"; }
+    reports := SettingsGroup {
+        selected: root.target == "reports";
+        SettingsToggle {
+            title: "Отчёты об ошибках";
+            hint: "Автоматически отправлять данные о сбоях.";
+            details: "Версия, система, текст ошибки и журнал последних действий, чтобы мы нашли и исправили проблему. Ссылки подписок, адреса и названия серверов, ключи и UUID вырезаются.";
+            checked: AppState.telemetry;
+            toggled(on) => {
+                Actions.set-telemetry(on);
+            }
+        }
+        Divider { }
+        VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                Button {
+                    text: "Создать отчёт";
+                    clicked => {
+                        Actions.report-problem();
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+            Text {
+                text: "Опишите, что случилось, и вы получите код отчёта. Передайте его в поддержку.";
+                font-size: Theme.fs-small;
+                color: Theme.fg.with-alpha(0.74);
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    project := SettingsGroup {
+        selected: root.target == "about";
+        Text {
+            text: "DUORAY " + AppState.version;
+            font-size: Theme.fs-title;
+            font-weight: 700;
+        }
+        Text {
+            text: "Клиент DUALIZM VPN на xray-core. Разработчик — DUALIZM. Новости и поддержка — в Telegram-канале @dualizm_vpn.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        SettingsActions {
+            first: "Сайт";
+            second: "@dualizm_vpn";
+            left-clicked => { Actions.open-url("https://duoray.pro"); }
+            right-clicked => { Actions.open-url("https://t.me/dualizm_vpn"); }
+        }
+        Divider { }
+        Text {
+            text: "© 2026 DUALIZM. Свободная программа: распространяется по лицензии GNU GPL v3, её можно изучать, менять и распространять. Поставляется без каких-либо гарантий. Учебный эксперимент, код написан с помощью ИИ-ассистента.";
+            font-size: Theme.fs-small;
+            color: Theme.fg.with-alpha(0.74);
+            wrap: word-wrap;
+        }
+        SettingsActions {
+            first: "Исходный код";
+            second: "Лицензия";
+            left-clicked => { Actions.open-url("https://github.com/m-a-prod/DUORAY-Mobile"); }
+            right-clicked => { Actions.open-url("https://github.com/m-a-prod/DUORAY-Mobile/blob/main/LICENSE"); }
+        }
     }
 }
 
 component SettingsPage inherits Rectangle {
     in property <length> bottom-inset;
-    // The side padding: more on a wide screen, keeping a centered column.
     in property <length> side: 12px;
-    property <int> theme-cols: root.side > 12px ? 3 : 2;
+    in-out property <int> section;
+    in-out property <string> target;
+    in-out property <string> query;
     callback cores();
+    callback apps(string);
+    property <bool> split: root.width >= 660px * max(1, Theme.text-scale);
+    property <length> menu-width: root.split ? min(396px, root.width * 0.46) : root.width;
+    property <int> detail: root.section == 0 && root.split ? 1 : root.section;
+    property <string> term: search.preedit-text == "" ? search.text
+        : Actions.composed-text(search.text, search.preedit-text, search.cursor-position-byte-offset);
+    property <[SettingsHit]> hits: Actions.search-settings(root.term);
     background: Theme.bg;
-    VerticalLayout {
-        PageTitle {
-            text: "Настройки";
-            padding-left: root.side + 6px;
+
+    function open(id: int, key: string) {
+        search.clear-focus();
+        if id == 10 {
+            Actions.report-problem();
+        } else if id == 8 {
+            root.apps(key == "auto" ? "Android Auto" : "");
+        } else {
+            root.target = key;
+            root.section = id;
         }
-        Flickable {
+    }
+    changed term => { results.content-y = 0px; }
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.menu-width;
+        height: root.height;
+        visible: root.split || root.section == 0;
+        HorizontalLayout {
+            padding-left: 18px;
+            padding-top: 10px;
+            padding-bottom: 6px;
+            Text {
+                text: "Настройки";
+                font-size: Theme.fs-display;
+                font-weight: 700;
+            }
+        }
+        HorizontalLayout {
+            padding: 12px;
+            padding-top: 6px;
+            Rectangle {
+                height: 46px;
+                border-radius: 23px;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: search.has-focus ? Theme.accent : Theme.outline;
+                Image {
+                    source: @image-url("icons/prefs-search.svg");
+                    width: 20px;
+                    height: 20px;
+                    x: 15px;
+                    colorize: Theme.muted;
+                }
+                search := TextInput {
+                    x: 46px;
+                    width: parent.width - 92px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text <=> root.query;
+                    input-type: InputType.search;
+                    single-line: true;
+                    font-size: Theme.fs-body;
+                    color: Theme.fg;
+                    accessible-label: "Поиск по настройкам";
+                    accepted => {
+                        if root.hits.length > 0 {
+                            root.open(root.hits[0].section, root.hits[0].target);
+                        }
+                    }
+                }
+                if root.term == "": Text {
+                    x: 46px;
+                    width: parent.width - 56px;
+                    height: parent.height;
+                    text: "Поиск по настройкам";
+                    font-size: Theme.fs-title;
+                    vertical-alignment: center;
+                    color: Theme.muted;
+                    overflow: elide;
+                }
+                if root.term != "": IconButton {
+                    x: parent.width - self.width - 4px;
+                    icon: Icons.close;
+                    label: "Очистить поиск";
+                    clicked => {
+                        search.clear-focus();
+                        root.query = "";
+                        search.focus();
+                    }
+                }
+            }
+        }
+        results := Flickable {
             vertical-stretch: 1;
             content-width: self.width;
-            content-height: content.preferred-height;
-            content := VerticalLayout {
-                padding: 12px;
-                padding-left: root.side;
-                padding-right: root.side;
-                padding-top: 4px;
+            content-height: items.preferred-height;
+            items := VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
                 padding-bottom: root.bottom-inset + 12px;
-                spacing: 10px;
+                spacing: 12px;
                 alignment: start;
-                HorizontalLayout {
-                    padding-left: 6px;
-                    SectionLabel {
-                        text: "ОФОРМЛЕНИЕ";
-                    }
+                if root.term == "": MenuGroup {
+                    sections: [1, 2, 3, 4];
+                    active: root.detail;
+                    select(id) => { root.open(id, ""); }
                 }
-                Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 12px;
-                        // Two tiles a row, three on a wide screen.
-                        for row in (AppState.themes.length + root.theme-cols - 1) / root.theme-cols: HorizontalLayout {
-                            spacing: 8px;
-                            for col in root.theme-cols: VerticalLayout {
-                                horizontal-stretch: 1;
-                                preferred-width: 0px;
-                                if row * root.theme-cols + col < AppState.themes.length: ThemeTile {
-                                    swatch: AppState.themes[row * root.theme-cols + col];
-                                    clicked => {
-                                        Actions.set-theme(row * root.theme-cols + col);
-                                    }
-                                }
-                            }
-                        }
-                        Stepper {
-                            title: "Размер текста";
-                            value: AppState.text-scale + " %";
-                            minus => {
-                                Actions.set-text-scale(AppState.text-scale - 10);
-                            }
-                            plus => {
-                                Actions.set-text-scale(AppState.text-scale + 10);
-                            }
-                        }
-                        ToggleRow {
-                            title: "Показывать тип сервера";
-                            checked: AppState.show-server-type;
-                            toggled(on) => {
-                                Actions.set-show-server-type(on);
-                            }
-                        }
-                    }
+                if root.term == "": MenuGroup {
+                    sections: [5, 6, 7];
+                    active: root.detail;
+                    select(id) => { root.open(id, ""); }
                 }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-top: 6px;
-                    SectionLabel {
-                        text: "ПОДПИСКИ";
-                    }
-                }
-                Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 14px;
-                        ToggleRow {
-                            title: "Отправлять HWID и данные устройства";
-                            hint: "Заголовки x-hwid, ОС и модель. Нужны панелям с лимитом устройств. Если выключить, уходит только User-Agent.";
-                            checked: AppState.send-device-info;
-                            toggled(on) => {
-                                Actions.set-send-device-info(on);
-                            }
-                        }
-                        ToggleRow {
-                            title: "Happ Spoof";
-                            hint: "Представляться клиентом Happ — для панелей, которые отдают подписку только ему. По умолчанию DUORAY представляется собой.";
-                            checked: AppState.happ-enabled;
-                            toggled(on) => {
-                                Actions.set-happ(on);
-                            }
-                        }
-                        // Flat `if`s: Slint under-measures wrapped text in a
-                        // conditional sub-layout.
-                        if AppState.happ-enabled: HorizontalLayout {
-                            spacing: 4px;
-                            for os[i] in ["Android", "iOS", "Windows", "macOS"]: Segment {
-                                text: os;
-                                active: AppState.happ-os == i;
-                                clicked => {
-                                    Actions.set-happ-os(i);
-                                }
-                            }
-                        }
-                        if AppState.happ-enabled: Text {
-                            text: AppState.happ-ua + "\nHWID " + AppState.happ-hwid;
-                            font-family: "monospace";
-                            font-size: Theme.fs-caption;
-                            color: Theme.muted;
-                            wrap: char-wrap;
-                        }
-                        if AppState.happ-enabled: HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "Новые ID";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.happ-new-ids();
-                                }
-                            }
-                            Button {
-                                text: "Другое устройство";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.happ-new-device();
-                                }
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-top: 6px;
-                    SectionLabel {
-                        text: "ПИНГ";
-                    }
-                }
-                Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-                        ToggleRow {
-                            title: "Сортировать по пингу";
-                            hint: "Для всех подписок: после проверки быстрее отвечающие серверы будут выше.";
-                            checked: AppState.sort-by-ping;
-                            toggled(on) => { Actions.toggle-sort(); }
-                        }
-                        HorizontalLayout {
-                            spacing: 4px;
-                            Segment {
-                                text: "HTTP GET";
-                                active: AppState.ping-mode == 0;
-                                clicked => {
-                                    Actions.set-ping-mode(0);
-                                }
-                            }
-                            Segment {
-                                text: "HEAD";
-                                active: AppState.ping-mode == 1;
-                                clicked => {
-                                    Actions.set-ping-mode(1);
-                                }
-                            }
-                            Segment {
-                                text: "TCP";
-                                active: AppState.ping-mode == 2;
-                                clicked => {
-                                    Actions.set-ping-mode(2);
-                                }
-                            }
-                            Segment {
-                                text: "ICMP";
-                                active: AppState.ping-mode == 3;
-                                clicked => {
-                                    Actions.set-ping-mode(3);
-                                }
-                            }
-                        }
-                        Text {
-                            text: AppState.ping-mode <= 1 ? "Настоящая задержка: запрос через сам сервер. Сервер, который сеть не пропускает, покажет «—»." : "Только до сервера: заблокированный сервер может показать хорошее время.";
-                            font-size: Theme.fs-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        // Flat `if`s, as in the Happ block above.
-                        if AppState.ping-mode <= 1: Text {
-                            text: "Адрес проверки";
-                            font-size: Theme.fs-body;
-                            font-weight: 600;
-                        }
-                        if AppState.ping-mode <= 1: Rectangle {
-                            height: 42px;
-                            border-radius: 10px;
-                            background: Theme.bg;
-                            border-width: url-input.has-focus ? 2px : 1px;
-                            border-color: url-input.has-focus ? Theme.accent : Theme.line;
-                            url-input := TextInput {
-                                x: 12px;
-                                width: parent.width - 24px;
-                                height: parent.height;
-                                vertical-alignment: center;
-                                single-line: true;
-                                text: AppState.ping-url;
-                                font-size: Theme.fs-small;
-                                color: Theme.fg;
-                                accepted => {
-                                    Actions.set-ping-url(self.text);
-                                }
-                                edited => {
-                                    Actions.set-ping-url(self.text);
-                                }
-                            }
-                        }
-                        if AppState.ping-mode <= 1: Text {
-                            text: "Режим";
-                            font-size: Theme.fs-body;
-                            font-weight: 600;
-                        }
-                        if AppState.ping-mode <= 1: HorizontalLayout {
-                            spacing: 4px;
-                            Segment {
-                                text: "Default";
-                                active: AppState.ping-proxy-mode == 0;
-                                clicked => {
-                                    Actions.set-ping-proxy-mode(0);
-                                }
-                            }
-                            Segment {
-                                text: "Double";
-                                active: AppState.ping-proxy-mode == 1;
-                                clicked => {
-                                    Actions.set-ping-proxy-mode(1);
-                                }
-                            }
-                            Segment {
-                                text: "KeepAlive";
-                                active: AppState.ping-proxy-mode == 2;
-                                clicked => {
-                                    Actions.set-ping-proxy-mode(2);
-                                }
-                            }
-                        }
-                        if AppState.ping-mode <= 1: Text {
-                            text: AppState.ping-proxy-mode == 0 ? "Default: один запрос, включая установку соединения." : AppState.ping-proxy-mode == 1 ? "Double: два запроса в одной сессии xray без повторного использования соединения. Берётся лучший результат." : "KeepAlive: два запроса через один транспорт. Второй идёт по уже установленному соединению; берётся лучший результат.";
-                            font-size: Theme.fs-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        Stepper {
-                            title: "Потоков на Wi-Fi";
-                            value: AppState.ping-threads;
-                            minus => {
-                                Actions.set-ping-threads(AppState.ping-threads - 1);
-                            }
-                            plus => {
-                                Actions.set-ping-threads(AppState.ping-threads + 1);
-                            }
-                        }
-                        Stepper {
-                            title: "Потоков в мобильной сети";
-                            value: AppState.mobile-ping-threads;
-                            minus => {
-                                Actions.set-mobile-ping-threads(AppState.mobile-ping-threads - 1);
-                            }
-                            plus => {
-                                Actions.set-mobile-ping-threads(AppState.mobile-ping-threads + 1);
-                            }
-                        }
-                        Text {
-                            text: "Операторы режут много новых соединений сразу: в мобильной сети серверы проверяются по одному.";
-                            font-size: Theme.fs-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        Stepper {
-                            title: "Таймаут";
-                            value: (AppState.ping-timeout / 1000) + " с";
-                            minus => {
-                                Actions.set-ping-timeout(AppState.ping-timeout - 1000);
-                            }
-                            plus => {
-                                Actions.set-ping-timeout(AppState.ping-timeout + 1000);
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-top: 6px;
-                    SectionLabel {
-                        text: "ПОДКЛЮЧЕНИЕ";
-                    }
-                }
-                Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        padding-bottom: 40px;
-                        spacing: 14px;
-                        VerticalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Работа в фоне";
-                                font-size: Theme.fs-body;
-                                font-weight: 600;
-                            }
-                            Text {
-                                text: AppState.battery-unrestricted ? "Разрешено: Android не остановит VPN ради экономии батареи." : "Android может остановить VPN в фоне, чтобы сберечь батарею. Разрешите DUORAY работать без ограничений.";
-                                font-size: Theme.fs-caption;
-                                color: AppState.battery-unrestricted ? Theme.muted : Theme.warn;
-                                wrap: word-wrap;
-                            }
-                            if !AppState.battery-unrestricted: HorizontalLayout {
-                                Button {
-                                    text: "Разрешить";
-                                    primary: true;
-                                    clicked => {
-                                        Actions.request-background();
-                                    }
-                                }
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                        if !AppState.exact-alarm-granted: VerticalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Точные будильники";
-                                font-size: Theme.fs-body;
-                                font-weight: 600;
-                            }
-                            Text {
-                                text: "Нужны, чтобы подписки обновлялись в фоне по расписанию, даже когда телефон спит (режим Doze).";
-                                font-size: Theme.fs-caption;
-                                color: Theme.warn;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                Button {
-                                    text: "Разрешить";
-                                    primary: true;
-                                    clicked => {
-                                        Actions.open-settings("alarms");
-                                    }
-                                }
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                        if AppState.oem-autostart-required: VerticalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Автозапуск в системе";
-                                font-size: Theme.fs-body;
-                                font-weight: 600;
-                            }
-                            Text {
-                                text: AppState.oem-autostart-granted ? "Разрешено: прошивка не блокирует запуск DUORAY в фоне." : "Прошивка телефона может блокировать автообновление подписок и восстановление VPN в фоне. Включите автозапуск для DUORAY.";
-                                font-size: Theme.fs-caption;
-                                color: AppState.oem-autostart-granted ? Theme.muted : Theme.warn;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                Button {
-                                    text: "Открыть настройки";
-                                    clicked => {
-                                        Actions.open-settings("autostart");
-                                    }
-                                }
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "IPv6";
-                                font-size: Theme.fs-body;
-                                font-weight: 600;
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                for label[i] in ["Выкл.", "Авто", "Вкл."]: Segment {
-                                    text: label;
-                                    active: AppState.ipv6-mode == i;
-                                    clicked => {
-                                        Actions.set-ipv6-mode(i);
-                                    }
-                                }
-                            }
-                            Text {
-                                text: AppState.ipv6-mode == 0 ? "Только IPv4, как в Happ: приложения сразу идут по IPv4. Подходит почти всем." : AppState.ipv6-mode == 1 ? "IPv6 в туннеле, если он работает в текущей сети. Нужен и серверу: без IPv6 на сервере часть сайтов не откроется." : "IPv6 в туннеле всегда. Только для серверов с IPv6.";
-                                font-size: Theme.fs-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
-                        }
-                        ToggleRow {
-                            title: "Контроль ядра";
-                            hint: "Локально следит за откликом Xray и мягко перезапускает ядро при зависании, не разрывая VPN. Внешние запросы не отправляет.";
-                            checked: AppState.health-watchdog;
-                            toggled(on) => {
-                                Actions.set-health-watchdog(on);
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Лимит памяти Xray";
-                                font-size: Theme.fs-body;
-                                font-weight: 600;
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                for opt in [
-                                    { label: "Выкл.", mb: 0 },
-                                    { label: "150 МБ", mb: 150 },
-                                    { label: "200 МБ", mb: 200 },
-                                    { label: "300 МБ", mb: 300 },
-                                ]: Segment {
-                                    text: opt.label;
-                                    active: AppState.xray-ram-limit == opt.mb;
-                                    clicked => {
-                                        Actions.set-xray-ram-limit(opt.mb);
-                                    }
-                                }
-                            }
-                            Text {
-                                text: AppState.xray-ram-limit == 0 ? "Перезапуск по памяти выключен." : "Если Xray займёт больше " + AppState.xray-ram-limit + " МБ, ядро мягко перезапустится, чтобы система не убила VPN.";
-                                font-size: Theme.fs-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
-                        }
-                        ToggleRow {
-                            title: "Kill switch";
-                            hint: "Если подключение оборвалось, интернет пропадает, а не идёт мимо VPN. Вернуть его: «Подключить» или «Отключить». Если Android выгрузит само приложение, защитит только системное «Блокировать соединения без VPN» в настройках постоянного VPN ниже.";
-                            checked: AppState.kill-switch;
-                            toggled(on) => {
-                                Actions.set-kill-switch(on);
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Постоянный VPN";
-                                font-size: Theme.fs-body;
-                                font-weight: 600;
-                            }
-                            Text {
-                                text: "Android сам запускает DUORAY после включения телефона и подключает к последнему серверу. Включается в настройках Android: DUORAY → «Постоянная VPN». Там же можно блокировать интернет без VPN; приложения, пущенные в обход, тогда останутся без сети.";
-                                font-size: Theme.fs-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                Button {
-                                    text: "Настройки VPN";
-                                    clicked => {
-                                        Actions.open-settings("vpn");
-                                    }
-                                }
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                        ToggleRow {
-                            title: "Подключаться при запуске";
-                            hint: "Сразу после запуска DUORAY подключается к последнему выбранному серверу.";
-                            checked: AppState.autoconnect;
-                            toggled(on) => {
-                                Actions.set-autoconnect(on);
-                            }
-                        }
-                        ToggleRow {
-                            title: "Живой пинг";
-                            hint: "Пока DUORAY открыт, раз в 5 секунд проверяет задержку подключённого сервера. Выключите, если оператор режет частые запросы: тогда «Держать подключение» не заметит, что сервер перестал отвечать.";
-                            checked: AppState.live-ping;
-                            toggled(on) => {
-                                Actions.set-live-ping(on);
-                            }
-                        }
-                        ToggleRow {
-                            title: "Держать подключение";
-                            hint: !AppState.live-ping ? "Включите «Живой пинг», чтобы DUORAY мог заметить сбой." : (AppState.reserve-count > 0 ? "Если сервер перестанет отвечать, DUORAY проверит резерв (" + AppState.reserve-count + "). " : "Если сервер перестанет отвечать, DUORAY проверит другие серверы подписки. ") + "Приоритет у сервера, который уже работал в этой сети. Для Wi-Fi и мобильной сети выбор запоминается отдельно. Если никто не ответит, подключение останется прежним.";
-                            checked: AppState.keep-connected;
-                            toggled(on) => {
-                                Actions.set-keep-connected(on);
-                            }
-                        }
-                        if AppState.keep-connected: Stepper {
-                            title: "Переключать через";
-                            value: AppState.failover-secs + " с";
-                            minus => {
-                                Actions.set-failover-secs(AppState.failover-secs - 5);
-                            }
-                            plus => {
-                                Actions.set-failover-secs(AppState.failover-secs + 5);
-                            }
-                        }
-                        ToggleRow {
-                            title: "Подключаться без Wi-Fi";
-                            hint: "Ушли с Wi-Fi на мобильную сеть, а VPN выключен: DUORAY подключится сам. Работает, пока DUORAY в памяти: включите «Работу в фоне».";
-                            checked: AppState.connect-off-wifi;
-                            toggled(on) => {
-                                Actions.set-connect-off-wifi(on);
-                            }
-                        }
-                        if AppState.connect-off-wifi: ToggleRow {
-                            title: "Отключать на Wi-Fi";
-                            hint: "Вернулись на Wi-Fi: VPN, включённый в мобильной сети, отключается. Включённый вручную на Wi-Fi остаётся.";
-                            checked: AppState.disconnect-on-wifi;
-                            toggled(on) => {
-                                Actions.set-disconnect-on-wifi(on);
-                            }
-                        }
-                        ToggleRow {
-                            title: "Переключаться при выборе сервера";
-                            hint: "Если VPN подключён, выбор другого сервера в списке сразу переключает подключение на него.";
-                            checked: AppState.switch-on-select;
-                            toggled(on) => {
-                                Actions.set-switch-on-select(on);
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-top: 6px;
-                    SectionLabel {
-                        text: "УВЕДОМЛЕНИЕ";
-                    }
-                }
-                Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 14px;
-                        ToggleRow {
-                            title: "Свернуть уведомление";
-                            hint: "Пока VPN работает, Android требует уведомление, убрать его совсем нельзя. Свёрнутое лежит внизу шторки одной строкой, без значка в строке состояния.";
-                            checked: AppState.quiet-notification;
-                            toggled(on) => {
-                                Actions.set-quiet-notification(on);
-                            }
-                        }
-                        if !AppState.quiet-notification: ToggleRow {
-                            title: "Закреплять в шторке";
-                            hint: "Android 16 и новее: подключение висит наверху шторки и значком в строке состояния (Live Update).";
-                            checked: AppState.live-update;
-                            toggled(on) => {
-                                Actions.set-live-update(on);
-                            }
-                        }
-                        ToggleRow {
-                            title: "Скорость в шторке в фоне";
-                            hint: "Пока приложение закрыто, уведомление показывает скорость и страну выхода: DUORAY раз в 3 секунды спрашивает счётчики у xray, только при включённом экране.";
-                            checked: AppState.background-stats;
-                            toggled(on) => {
-                                Actions.set-background-stats(on);
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-top: 6px;
-                    SectionLabel {
-                        text: "РЕЖИМ РАБОТЫ";
-                    }
-                }
-                Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 14px;
-                        Rectangle {
-                            border-radius: 11px;
-                            background: Theme.fg.with-alpha(0.05);
-                            HorizontalLayout {
-                                padding: 3px;
-                                spacing: 3px;
-                                for mode[i] in ["VPN", "VPN + прокси", "Прокси"]: Segment {
-                                    text: mode;
-                                    active: AppState.tunnel-mode == i;
-                                    clicked => {
-                                        Actions.set-tunnel-mode(i);
-                                    }
-                                }
-                            }
-                        }
-                        Text {
-                            text: AppState.tunnel-mode == 0 ? "Весь трафик телефона идёт через VPN." : AppState.tunnel-mode == 1 ? "VPN, и рядом SOCKS5/HTTP-прокси: для приложений, которым его указывают, и для других устройств через хотспот." : "Без VPN: только SOCKS5/HTTP-прокси. Через него идут только приложения, где он указан (или все, если указать HTTP-прокси в настройках Wi-Fi). Работает вместе с другим VPN, например Tailscale.";
-                            font-size: Theme.fs-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        if AppState.tunnel-mode != 0: ToggleRow {
-                            title: "Доступ через хотспот";
-                            hint: "Прокси открыт для устройств в той же Wi-Fi сети или на точке доступа телефона: укажите его в их настройках сети." + (AppState.tunnel-mode == 1 ? " Локальная сеть идёт мимо VPN." : "") + " Выключено: только приложения на телефоне.";
-                            checked: AppState.share-enabled;
-                            toggled(on) => {
-                                Actions.set-share(on);
-                            }
-                        }
-                        if AppState.tunnel-mode != 0: Text {
-                            text: AppState.share-addresses;
-                            font-family: "monospace";
-                            font-size: Theme.fs-small;
-                            color: Theme.fg;
-                            wrap: word-wrap;
-                        }
-                        if AppState.tunnel-mode != 0: HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Порт";
-                                font-size: Theme.fs-body;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                            Rectangle {
-                                width: 96px;
-                                height: 42px;
-                                border-radius: 10px;
-                                background: Theme.bg;
-                                border-width: port-input.has-focus ? 2px : 1px;
-                                border-color: port-input.has-focus ? Theme.accent : Theme.line;
-                                port-input := TextInput {
-                                    x: 12px;
-                                    width: parent.width - 24px;
-                                    height: parent.height;
-                                    vertical-alignment: center;
-                                    single-line: true;
-                                    input-type: number;
-                                    text: AppState.share-port;
-                                    font-size: Theme.fs-small;
-                                    color: Theme.fg;
-                                    accepted => {
-                                        Actions.set-share-port(self.text);
-                                    }
-                                }
-                            }
-                            Button {
-                                text: "Применить";
-                                enabled: port-input.text != AppState.share-port;
-                                clicked => {
-                                    Actions.set-share-port(port-input.text);
-                                }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        if AppState.tunnel-mode != 0: Text {
-                            text: "SOCKS5 — на этом порту, HTTP — на следующем. Пока прокси работает, порты заняты: другой клиент с прокси на тех же портах (v2rayNG, INCY берут 10808 и 10809) не запустится. Выключается прокси кнопкой «Отключить».";
-                            font-size: Theme.fs-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        if AppState.tunnel-mode != 0 && AppState.share-enabled && !AppState.local-network: Text {
-                            text: "Android не пускает к телефону устройства из сети: разрешите DUORAY доступ к локальной сети.";
-                            font-size: Theme.fs-caption;
-                            color: Theme.warn;
-                            wrap: word-wrap;
-                        }
-                        if AppState.tunnel-mode != 0 && AppState.share-enabled && !AppState.local-network: HorizontalLayout {
-                            Button {
-                                text: "Разрешить";
-                                primary: true;
-                                clicked => {
-                                    Actions.request-local-network();
-                                }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        if AppState.tunnel-mode != 0: ToggleRow {
-                            title: "Логин и пароль";
-                            hint: "Без них прокси может использовать любое приложение на телефоне, в том числе чтобы проверить, включён ли VPN, а с хотспотом — любое устройство в сети. Прокси в настройках Wi-Fi Android логин и пароль не передаёт: для него выключите.";
-                            checked: AppState.share-auth;
-                            toggled(on) => {
-                                Actions.set-share-auth(on);
-                            }
-                        }
-                        if AppState.tunnel-mode != 0 && AppState.share-auth: Text {
-                            text: AppState.share-user + " / " + AppState.share-pass;
-                            font-family: "monospace";
-                            font-size: Theme.fs-small;
-                            color: Theme.fg;
-                        }
-                        if AppState.tunnel-mode != 0 && AppState.share-auth: HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "Скопировать";
-                                clicked => {
-                                    Actions.copy-text(AppState.share-user + ":" + AppState.share-pass);
-                                }
-                            }
-                            Button {
-                                text: "Новый пароль";
-                                clicked => {
-                                    Actions.new-share-password();
-                                }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-top: 6px;
-                    SectionLabel {
-                        text: "ВИДЖЕТЫ";
-                    }
-                }
-                Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-                        Text {
-                            text: "Подключение, страна и скорость на главном экране. Нажмите — DUORAY предложит поставить виджет, его можно растянуть.";
-                            font-size: Theme.fs-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "Кнопка";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.pin-widget("button");
-                                }
-                            }
-                            Button {
-                                text: "Подключение";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.pin-widget("status");
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "Подробно";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.pin-widget("detail");
-                                }
-                            }
-                            Button {
-                                text: "Избранное";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.pin-widget("favorites");
-                                }
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-top: 6px;
-                    SectionLabel {
-                        text: "ОТЧЁТЫ И ОБНОВЛЕНИЯ";
-                    }
-                }
-                Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 14px;
-                        ToggleRow {
-                            title: "Отправлять отчёты об ошибках";
-                            hint: "Версия, система, текст ошибки и журнал последних действий, чтобы мы нашли и исправили проблему. Ссылки подписок, адреса и названия серверов, ключи и UUID вырезаются.";
-                            checked: AppState.telemetry;
-                            toggled(on) => {
-                                Actions.set-telemetry(on);
-                            }
-                        }
-                        ToggleRow {
-                            title: "Проверять обновления";
-                            hint: "В любой сети: по Wi-Fi и по мобильной. Новая версия скачивается сама по Wi-Fi и проверяется по цифровой подписи. Устанавливается только по вашему нажатию.";
-                            checked: AppState.auto-update;
-                            toggled(on) => {
-                                Actions.set-auto-update(on);
-                            }
-                        }
-                        if AppState.auto-update: ToggleRow {
-                            title: "Скачивать и по мобильной сети";
-                            hint: "Обновление, около 35 МБ, скачивается само и без Wi-Fi. Выключено: без Wi-Fi о новой версии сообщит баннер над списком серверов, загрузка начнётся по нажатию.";
-                            checked: AppState.update-on-mobile;
-                            toggled(on) => {
-                                Actions.set-update-on-mobile(on);
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "Проверить обновления";
-                                clicked => {
-                                    Actions.check-update();
-                                }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        if AppState.update-info != "": Text {
-                            text: AppState.update-info;
-                            font-size: Theme.fs-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        Divider { }
-                        VerticalLayout {
-                            spacing: 8px;
-                            HorizontalLayout {
-                                Button {
-                                    text: "Сообщить о проблеме";
-                                    clicked => {
-                                        Actions.report-problem();
-                                    }
-                                }
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                            Text {
-                                text: "Опишите, что случилось, и вы получите код отчёта. Передайте его в поддержку.";
-                                font-size: Theme.fs-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-top: 6px;
-                    SectionLabel {
-                        text: "ЯДРО XRAY";
-                    }
-                }
-                Card {
+                if root.term == "": Rectangle {
+                    min-height: 48px;
+                    border-radius: Theme.radius;
+                    background: report.pressed ? Theme.tonal : transparent;
+                    accessible-role: button;
+                    accessible-label: "Сообщить о проблеме";
+                    accessible-action-default => { root.open(10, ""); }
                     HorizontalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            alignment: center;
-                            Text {
-                                text: AppState.core-label;
-                                font-size: Theme.fs-body;
-                                font-weight: 600;
-                                overflow: elide;
-                            }
-                        }
-                        Button {
-                            text: "Выбрать";
-                            clicked => {
-                                root.cores();
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-top: 6px;
-                    SectionLabel {
-                        text: "ЖУРНАЛ XRAY";
-                    }
-                }
-                Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-                        Button {
-                            text: AppState.xray-log == "" ? "Показать" : "Обновить";
-                            clicked => {
-                                Actions.load-log();
-                            }
-                        }
-                        if AppState.xray-log != "": Text {
-                            text: AppState.xray-log;
-                            font-family: "monospace";
-                            font-size: 10px;
-                            color: Theme.muted;
-                            wrap: char-wrap;
-                        }
-                    }
-                }
-                // About DUORAY (GPL "Appropriate Legal Notices"), as on the desktop.
-                Card {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-                        Text {
-                            text: "DUORAY " + AppState.version;
-                            font-size: Theme.fs-title;
-                            font-weight: 700;
+                        padding-left: 14px;
+                        spacing: 13px;
+                        Image {
+                            source: SettingsNav.icons[10];
+                            width: 21px;
+                            colorize: Theme.accent;
+                            vertical-alignment: center;
                         }
                         Text {
-                            text: "Клиент DUALIZM VPN на xray-core. Разработчик — DUALIZM. Новости и поддержка — в Telegram-канале @dualizm_vpn.";
-                            font-size: Theme.fs-small;
-                            color: Theme.muted;
+                            text: "Сообщить о проблеме";
+                            font-size: Theme.fs-body;
+                            font-weight: 600;
+                            color: Theme.accent;
+                            vertical-alignment: center;
                             wrap: word-wrap;
                         }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "Сайт";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.open-url("https://duoray.pro");
-                                }
-                            }
-                            Button {
-                                text: "@dualizm_vpn";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.open-url("https://t.me/dualizm_vpn");
-                                }
-                            }
-                        }
-                        Divider { }
-                        Text {
-                            text: "© 2026 DUALIZM. Свободная программа: распространяется по лицензии GNU GPL v3, её можно изучать, менять и распространять. Поставляется без каких-либо гарантий. Учебный эксперимент, код написан с помощью ИИ-ассистента.";
-                            font-size: Theme.fs-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "Исходный код";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.open-url("https://github.com/m-a-prod/DUORAY-Mobile");
-                                }
-                            }
-                            Button {
-                                text: "Лицензия";
-                                horizontal-stretch: 1;
-                                clicked => {
-                                    Actions.open-url("https://github.com/m-a-prod/DUORAY-Mobile/blob/main/LICENSE");
-                                }
-                            }
+                    }
+                    report := TouchArea { clicked => { root.open(10, ""); } }
+                }
+                if root.term != "" && root.hits.length == 0: Text {
+                    text: "Ничего не найдено. Попробуйте «MTU», «обход» или «виджеты».";
+                    wrap: word-wrap;
+                    color: Theme.muted;
+                    font-size: Theme.fs-small;
+                }
+                if root.hits.length > 0: Card {
+                    VerticalLayout {
+                        for hit[i] in root.hits: SettingsRow {
+                            divided: i > 0;
+                            selected: root.split && root.detail == hit.section && root.target == hit.target;
+                            title: hit.title;
+                            value: SettingsNav.titles[hit.section];
+                            icon: SettingsNav.icons[hit.section];
+                            clicked => { root.open(hit.section, hit.target); }
                         }
                     }
                 }
             }
+        }
+    }
+
+    if root.detail > 0 && root.detail <= 7: VerticalLayout {
+        x: root.split ? root.menu-width : 0px;
+        y: 0px;
+        width: root.width - self.x;
+        height: root.height;
+        if !root.split: PageHeader {
+            text: SettingsNav.titles[root.detail];
+            // Leave room for the longest word next to the back button.
+            title-size: root.detail == 2 ? min(Theme.fs-heading, (root.width - 68px) / 10.25) : Theme.fs-heading;
+            back => {
+                root.section = 0;
+                root.target = "";
+            }
+        }
+        if root.split: PageTitle { text: SettingsNav.titles[root.detail]; }
+        if root.detail == 1: ConnectionSettings {
+            target: root.target;
+            narrow: root.width - (root.split ? root.menu-width : 0px) < 330px * Theme.text-scale;
+            bottom-inset: root.bottom-inset;
+            side: root.split ? Theme.gutter(root.width - root.menu-width, 12px) : root.side;
+        }
+        if root.detail == 2: AutomaticSettings {
+            target: root.target;
+            narrow: root.width - (root.split ? root.menu-width : 0px) < 330px * Theme.text-scale;
+            bottom-inset: root.bottom-inset;
+            side: root.split ? Theme.gutter(root.width - root.menu-width, 12px) : root.side;
+        }
+        if root.detail == 3: ServerSettings {
+            target: root.target;
+            narrow: root.width - (root.split ? root.menu-width : 0px) < 330px * Theme.text-scale;
+            bottom-inset: root.bottom-inset;
+            side: root.split ? Theme.gutter(root.width - root.menu-width, 12px) : root.side;
+        }
+        if root.detail == 4: SubscriptionSettings {
+            target: root.target;
+            narrow: root.width - (root.split ? root.menu-width : 0px) < 330px * Theme.text-scale;
+            bottom-inset: root.bottom-inset;
+            side: root.split ? Theme.gutter(root.width - root.menu-width, 12px) : root.side;
+        }
+        if root.detail == 5: AppearanceSettings {
+            target: root.target;
+            narrow: root.width - (root.split ? root.menu-width : 0px) < 330px * Theme.text-scale;
+            bottom-inset: root.bottom-inset;
+            side: root.split ? Theme.gutter(root.width - root.menu-width, 12px) : root.side;
+        }
+        if root.detail == 6: EngineSettings {
+            target: root.target;
+            narrow: root.width - (root.split ? root.menu-width : 0px) < 330px * Theme.text-scale;
+            bottom-inset: root.bottom-inset;
+            side: root.split ? Theme.gutter(root.width - root.menu-width, 12px) : root.side;
+            cores => { root.cores(); }
+        }
+        if root.detail == 7: AboutSettings {
+            target: root.target;
+            narrow: root.width - (root.split ? root.menu-width : 0px) < 330px * Theme.text-scale;
+            bottom-inset: root.bottom-inset;
+            side: root.split ? Theme.gutter(root.width - root.menu-width, 12px) : root.side;
         }
     }
 }
@@ -4482,7 +5067,7 @@ component ConsentSheet inherits Rectangle {
                 wrap: word-wrap;
             }
             Text {
-                text: "Передумать можно в любой момент: Настройки → Отчёты и обновления.";
+                text: "Отключить отправку отчётов можно в разделе «Настройки → О приложении».";
                 font-size: Theme.fs-caption;
                 color: Theme.muted;
                 wrap: word-wrap;
@@ -4771,6 +5356,20 @@ export component AppWindow inherits Window {
     // 0 servers, 1 routing, 2 settings; the apps list opens over routing.
     in-out property <int> page;
     in-out property <bool> apps-open;
+    property <string> apps-initial-filter;
+    property <int> settings-section;
+    property <string> settings-target;
+    property <string> settings-query;
+    function open-apps(filter: string) {
+        root.apps-initial-filter = filter;
+        Actions.load-apps();
+        if filter != "" { Actions.filter-apps(filter); }
+        root.apps-open = true;
+    }
+    function settings-home() {
+        root.settings-section = 0;
+        root.settings-target = "";
+    }
     in-out property <bool> cores-open;
     in-out property <bool> adding;
     // Rust opens the add sheet for a duoray:// link.
@@ -4862,6 +5461,10 @@ export component AppWindow inherits Window {
             root.cores-open = false;
         } else if (root.apps-open) {
             root.apps-open = false;
+        } else if (root.page == 2 && root.settings-section != 0) {
+            root.settings-home();
+        } else if (root.page == 2 && root.settings-query != "") {
+            root.settings-query = "";
         } else if (root.page != 0) {
             root.page = 0;
         } else {
@@ -4875,6 +5478,7 @@ export component AppWindow inherits Window {
     // changes: a binding on it would loop through the window's own layout.
     property <bool> wide;
     property <length> side: 12px;
+    property <length> tab-width: 112px;
     property <length> rail-w: root.wide ? 112px * max(1.0, Theme.text-scale) : 0px;
     property <float> text-scale: Theme.text-scale;
     changed text-scale => {
@@ -4883,6 +5487,7 @@ export component AppWindow inherits Window {
     property <length> content-w: root.width - root.rail-w - root.safe-area-insets.left - root.safe-area-insets.right;
     function relayout() {
         root.wide = root.width >= 600px;
+        root.tab-width = max(1px, (root.content-w - 24px) / 3);
         root.side = Theme.gutter(root.width - (root.wide ? 112px * max(1.0, Theme.text-scale) : 0px) - root.safe-area-insets.left - root.safe-area-insets.right, 12px);
     }
     changed width => {
@@ -4897,6 +5502,8 @@ export component AppWindow inherits Window {
         root.confirm-profile-delete = false;
         root.apps-open = false;
         root.cores-open = false;
+        root.settings-home();
+        root.settings-query = "";
         root.page = p;
     }
     back-keys := FocusScope {
@@ -5034,32 +5641,34 @@ export component AppWindow inherits Window {
                 }
             }
         }
-        if root.page == 1: RoutingPage {
+        if root.page != 0: Rectangle {
             vertical-stretch: 1;
-            bottom-inset: root.wide ? root.bottom : 0px;
-            side: root.side;
-            pick(target) => {
-                root.picking = target;
+            background: Theme.bg;
+            if root.page == 2: SettingsPage {
+                visible: root.settings-section != 9;
+                bottom-inset: root.wide ? root.bottom : 0px;
+                side: root.side;
+                section <=> root.settings-section;
+                target <=> root.settings-target;
+                query <=> root.settings-query;
+                apps(filter) => { root.open-apps(filter); }
+                cores => {
+                    root.cores-open = true;
+                    Actions.open-cores();
+                }
             }
-            open-apps => {
-                Actions.load-apps();
-                root.apps-open = true;
-            }
-            edit-rule(index) => {
-                root.rule-editor-index = index;
-                root.rule-editor-open = true;
-            }
-            delete-profile => {
-                root.confirm-profile-delete = true;
-            }
-        }
-        if root.page == 2: SettingsPage {
-            vertical-stretch: 1;
-            bottom-inset: root.wide ? root.bottom : 0px;
-            side: root.side;
-            cores => {
-                root.cores-open = true;
-                Actions.open-cores();
+            if root.page == 1 || root.settings-section == 9: RoutingPage {
+                bottom-inset: root.wide ? root.bottom : 0px;
+                side: root.side;
+                target: root.page == 2 ? root.settings-target : "";
+                back => { root.settings-home(); }
+                pick(target) => { root.picking = target; }
+                open-apps => { root.open-apps(""); }
+                edit-rule(index) => {
+                    root.rule-editor-index = index;
+                    root.rule-editor-open = true;
+                }
+                delete-profile => { root.confirm-profile-delete = true; }
             }
         }
         // The bottom bar: no outline, its sides would sit on the curved edges
@@ -5067,32 +5676,39 @@ export component AppWindow inherits Window {
         if !root.wide: Rectangle {
             height: 64px + max(root.bottom, 8px);
             background: Theme.card;
-            HorizontalLayout {
+            bar := HorizontalLayout {
+                property <length> label-size: min(Theme.fs-caption, root.tab-width / 6.4);
                 padding-left: 12px;
                 padding-right: 12px;
                 padding-bottom: max(root.bottom, 8px);
                 NavItem {
+                    preferred-width: 0px;
+                    label-size: bar.label-size;
                     icon: @image-url("icons/list.svg");
                     text: "Серверы";
                     active: root.page == 0;
                     clicked => {
-                        root.page = 0;
+                        root.go-page(0);
                     }
                 }
                 NavItem {
+                    preferred-width: 0px;
+                    label-size: bar.label-size;
                     icon: @image-url("icons/route.svg");
-                    text: "Маршрутизация";
+                    text: root.tab-width < 106px * Theme.text-scale ? "Правила" : "Маршрутизация";
                     active: root.page == 1;
                     clicked => {
-                        root.page = 1;
+                        root.go-page(1);
                     }
                 }
                 NavItem {
+                    preferred-width: 0px;
+                    label-size: bar.label-size;
                     icon: @image-url("icons/settings.svg");
                     text: "Настройки";
                     active: root.page == 2;
                     clicked => {
-                        root.page = 2;
+                        root.go-page(2);
                     }
                 }
             }
@@ -5145,6 +5761,7 @@ export component AppWindow inherits Window {
         background: Theme.bg;
         TouchArea { }
         AppsPage {
+            initial-filter: root.apps-initial-filter;
             x: root.side - 12px;
             width: root.content-w - 2 * self.x;
             bottom-inset: root.bottom;

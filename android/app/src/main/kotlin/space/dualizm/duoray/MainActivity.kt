@@ -16,6 +16,8 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
+import android.view.SurfaceView
+import android.view.ViewGroup
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.core.content.FileProvider
@@ -39,8 +41,9 @@ class MainActivity : NativeActivity() {
         SubscriptionAlarm.restore(this)
         NetworkWatcher.start(applicationContext)
         super.onCreate(savedInstanceState)
+        val surface = installContentSurface()
         preferHighRefreshRate()
-        watchCaption()
+        watchCaption(surface)
         handleLink(intent)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -99,6 +102,24 @@ class MainActivity : NativeActivity() {
         }
     }
 
+    /**
+     * EMUI and MagicOS draw the floating window controls in the decor. When
+     * NativeActivity takes the entire window surface, that decor cannot draw.
+     * Keep its NativeContentView and input queue, but give Skia a surface in
+     * the content area before the window is attached.
+     */
+    private fun installContentSurface(): SurfaceView? {
+        if (listOf(Build.MANUFACTURER, Build.BRAND).none {
+                it.equals("huawei", ignoreCase = true) || it.equals("honor", ignoreCase = true)
+            }) return null
+        val content = findViewById<ViewGroup>(android.R.id.content) ?: return null
+        window.takeSurface(null)
+        return SurfaceView(this).also {
+            it.holder.addCallback(this)
+            content.addView(it, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+    }
+
     /** The insets last reported to Rust, in pixels. */
     private var captionTop = -1
     private var barsBottom = -1
@@ -110,14 +131,28 @@ class MainActivity : NativeActivity() {
      * window's insets; Slint's safe area leaves them out for such a window,
      * so Rust adds them.
      */
-    private fun watchCaption() {
-        if (Build.VERSION.SDK_INT < 30) return
+    private fun watchCaption(surface: SurfaceView?) {
+        if (Build.VERSION.SDK_INT < 30 && surface == null) return
         val decor = window.decorView
+        val origin = IntArray(2)
         decor.viewTreeObserver.addOnGlobalLayoutListener {
-            val insets = decor.rootWindowInsets
-            val top = insets?.getInsets(android.view.WindowInsets.Type.captionBar())?.top ?: 0
-            val bars = android.view.WindowInsets.Type.navigationBars() or android.view.WindowInsets.Type.tappableElement()
-            val bottom = insets?.getInsets(bars)?.bottom ?: 0
+            var top = 0
+            var bottom = 0
+            if (Build.VERSION.SDK_INT >= 30) {
+                val insets = decor.rootWindowInsets
+                top = insets?.getInsets(android.view.WindowInsets.Type.captionBar())?.top ?: 0
+                val bars = android.view.WindowInsets.Type.navigationBars() or android.view.WindowInsets.Type.tappableElement()
+                bottom = insets?.getInsets(bars)?.bottom ?: 0
+            }
+            if (surface != null && surface.width > 0 && surface.height > 0) {
+                surface.getLocationInWindow(origin)
+                val right = (decor.width - origin[0] - surface.width).coerceAtLeast(0)
+                val below = (decor.height - origin[1] - surface.height).coerceAtLeast(0)
+                Native.surfaceFrame(origin[0], origin[1], surface.width, surface.height, right, below, top)
+                // Reserve only the portion of a system bar overlapping the surface.
+                top = (top - origin[1]).coerceAtLeast(0)
+                bottom = (bottom - below).coerceAtLeast(0)
+            }
             if (top != captionTop || bottom != barsBottom) {
                 captionTop = top
                 barsBottom = bottom

@@ -117,6 +117,7 @@ pub fn through_server<T>(server: &Server, host: &Host, name: &str, job: impl FnO
     let mut config = rt.config;
     service::strip_interface(&mut config);
     strip_geo(&mut config);
+    crate::route_ip::config(&config, None)?;
     let dir = host.run_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{name}.json"));

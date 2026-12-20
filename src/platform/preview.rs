@@ -23,7 +23,7 @@ impl Platform for Preview {
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(700));
             // No TUN here: a negative descriptor makes the service pretend.
-            service::on_tun_up(-1);
+            service::on_tun_up(-1, crate::settings::DEFAULT_MTU);
         });
     }
 

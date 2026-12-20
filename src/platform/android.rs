@@ -255,17 +255,23 @@ pub extern "system" fn Java_space_dualizm_duoray_Native_init<'a>(
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// `Native.tunUp(service, fd)`: the VpnService opened the TUN.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_space_dualizm_duoray_Native_tunMtu(_env: EnvUnowned, _class: JClass) -> jint {
+    service::host().map_or(crate::settings::DEFAULT_MTU, |host| crate::settings::MobileSettings::load(&host.settings()).mtu).into()
+}
+
+/// `Native.tunUp(service, fd, mtu)`: the VpnService opened the TUN.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_space_dualizm_duoray_Native_tunUp<'a>(
     mut env: EnvUnowned<'a>,
     _class: JClass<'a>,
     vpn: JObject<'a>,
     fd: jint,
+    mtu: jint,
 ) -> jboolean {
     env.with_env(|env| -> jni::errors::Result<jboolean> {
         *lock(&VPN) = Some(env.new_global_ref(&vpn)?);
-        Ok(service::on_tun_up(fd))
+        Ok(service::on_tun_up(fd, mtu as u16))
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }

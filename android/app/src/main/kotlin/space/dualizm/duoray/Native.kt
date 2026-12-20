@@ -118,7 +118,8 @@ object Native {
     @JvmStatic external fun init(filesDir: String, nativeLibraryDir: String, deviceId: String, osVersion: String, model: String)
 
     /** The TUN is open; false when Rust has nothing to run on it. */
-    @JvmStatic external fun tunUp(service: DuorayVpnService, fd: Int): Boolean
+    @JvmStatic external fun tunUp(service: DuorayVpnService, fd: Int, mtu: Int): Boolean
+    @JvmStatic external fun tunMtu(): Int
 
     @JvmStatic external fun tunDown()
 
@@ -153,6 +154,9 @@ object Native {
 
     /** A floating window's caption bar over its top and the bars over its bottom, in pixels. */
     @JvmStatic external fun windowInsets(top: Int, bottom: Int)
+
+    /** SurfaceView bounds and system caption hit area, in window pixels (Slint backend). */
+    @JvmStatic external fun surfaceFrame(left: Int, top: Int, width: Int, height: Int, rightGap: Int, bottomGap: Int, caption: Int)
 
     /** The system Back, while the window takes it. */
     @JvmStatic external fun back()

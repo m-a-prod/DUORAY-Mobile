@@ -306,8 +306,7 @@ impl App {
                 match result {
                     Ok(file) => {
                         diag::log(format!("update {} downloaded and verified", found.version));
-                        let notes = if found.notes.is_empty() { String::new() } else { format!(" Что нового: {}", found.notes) };
-                        app.set_update_info(&format!("Версия {} загружена и проверена.{notes}", found.version));
+                        app.set_update_info(&format!("Версия {} загружена и проверена.", found.version));
                         app.update = UpdateState::Ready(found, file);
                         if install {
                             app.update_clicked();
@@ -361,6 +360,10 @@ impl App {
             UpdateState::Ready(f, _) => (format!("DUORAY {} загружено · нажмите, чтобы установить", f.version), -1.0),
         };
         let st = ui.global::<AppState>();
+        st.set_update_notes(match &self.update {
+            UpdateState::Ready(found, _) => found.notes.trim().into(),
+            _ => Default::default(),
+        });
         st.set_update_banner(if detail.is_empty() { "".into() } else { "Доступно обновление".into() });
         st.set_update_detail(detail.into());
         st.set_update_progress(progress);
